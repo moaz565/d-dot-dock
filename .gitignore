@@ -1,0 +1,7 @@
+/target/
+*.exe
+*.pdb
+settings.toml
+settings.toml.*
+*.local.*
+*.log
