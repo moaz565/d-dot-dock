@@ -51,7 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     UpdateLayeredWindow, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY,
     WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP,
     WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WindowFromPoint,
 };
 use windows::core::PCWSTR;
 
@@ -441,6 +441,9 @@ impl DockApp {
             .collect();
 
         settings.auto_hide = settings.auto_hide || flags.start_hidden;
+        let fullscreen_suppressed =
+            windows_track::is_any_fullscreen(&tracked_windows).unwrap_or(false);
+        let initial_visible = !flags.start_hidden && !fullscreen_suppressed;
 
         let mut app = Box::new(Self {
             hinstance,
@@ -464,7 +467,7 @@ impl DockApp {
             win_coalesce_active: false,
             tracked_windows,
             pin_running,
-            fullscreen_suppressed: false,
+            fullscreen_suppressed,
             hotkey: Some(hotkey),
             settings,
             read_only_future_schema,
@@ -474,7 +477,7 @@ impl DockApp {
             shadow_cache,
             layout,
             dpi,
-            visible: !flags.start_hidden,
+            visible: initial_visible,
             manual_hide: false,
             raw_input_active: false,
             dwell_timer_active: false,
@@ -916,9 +919,11 @@ impl DockApp {
             }
         }
 
-        // Fullscreen suppression (never confuses maximized windows with fullscreen).
-        // `None` means a transient shell overlay (Alt+Tab / Task View) is active: keep prior state.
-        if let Some(fs) = windows_track::is_foreground_fullscreen()
+        // Fullscreen suppression (never confuses maximized windows with fullscreen,
+        // and keeps dock hidden if any non-minimized window is fullscreen even when
+        // clicking taskbar, WiFi/battery/clock, Search, or opening another app).
+        let mut visibility_applied = false;
+        if let Some(fs) = windows_track::is_any_fullscreen(&self.tracked_windows)
             && fs != self.fullscreen_suppressed
         {
             self.fullscreen_suppressed = fs;
@@ -929,11 +934,12 @@ impl DockApp {
                 self.visible = true;
             }
             self.apply_visibility();
-            return;
+            visibility_applied = true;
         }
 
         // Dodge visibility mode (event-driven, zero polling).
-        if !self.fullscreen_suppressed
+        if !visibility_applied
+            && !self.fullscreen_suppressed
             && !self.manual_hide
             && self.settings.visibility_mode == VisibilityMode::Dodge
         {
@@ -943,7 +949,6 @@ impl DockApp {
             if self.visible != want_visible {
                 self.visible = want_visible;
                 self.apply_visibility();
-                return;
             }
         }
 
@@ -1065,6 +1070,44 @@ impl DockApp {
         }
     }
 
+    /// Returns `true` only if the top-level window directly under `pt` is one of the dock's
+    /// hit-target windows. When a popup menu, Settings window, or flyout covers the dock,
+    /// `WM_MOUSELEAVE` may not fire or may be missed while modal UI runs; checking
+    /// `WindowFromPoint` prevents icons from staying stuck magnified.
+    fn is_cursor_on_hit_window(&self, pt: POINT) -> bool {
+        let under = unsafe { WindowFromPoint(pt) };
+        if under.0.is_null() {
+            return false;
+        }
+        self.hit_windows.iter().any(|hw| hw.hwnd == under)
+    }
+
+    /// Re-synchronizes hover magnification to the live cursor position and top-most window.
+    /// Called after opening Settings or closing modal click/context menus because those
+    /// transitions can swallow `WM_MOUSELEAVE` and leave the dock frozen in a zoomed state.
+    fn sync_hover_to_cursor(&mut self) {
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() || !self.is_cursor_on_hit_window(pt) {
+            self.set_hover(None, None);
+        } else if let Some(i) = self
+            .layout
+            .hit_rects
+            .iter()
+            .position(|r| r.contains(pt.x, pt.y))
+        {
+            self.set_hover(Some(i), Some(pt));
+            let id = unsafe {
+                SetTimer(
+                    Some(self.visual_hwnd),
+                    TIMER_HOVER_LEAVE,
+                    HOVER_LEAVE_GRACE_MS,
+                    None,
+                )
+            };
+            self.hover_leave_timer_active = id != 0;
+        }
+    }
+
     fn set_hover(&mut self, idx: Option<usize>, cursor_pt: Option<POINT>) {
         // Freeze magnification during incoming OLE drags so targets don't move.
         if self.gap_drop_visible {
@@ -1142,7 +1185,7 @@ impl DockApp {
     }
 
     fn apply_visibility(&mut self) {
-        if self.visible && !self.settings.pins.is_empty() {
+        if self.visible && !self.fullscreen_suppressed && !self.settings.pins.is_empty() {
             self.cancel_dwell_timer();
             if self.raw_input_active {
                 raw_input::unregister_mouse_sink();
@@ -1256,6 +1299,7 @@ impl DockApp {
     }
 
     fn open_settings(&mut self, select_idx: Option<usize>, notice: Option<&str>) {
+        self.sync_hover_to_cursor();
         if let Some(ref mut win) = self.settings_win {
             win.sync_state(&self.settings, self.last_removed.is_some());
             if let Some(i) = select_idx {
@@ -1570,7 +1614,11 @@ impl DockApp {
     }
 
     fn handle_raw_input(&mut self) {
-        if self.visible || !self.settings.auto_hide || self.manual_hide {
+        if self.visible
+            || self.fullscreen_suppressed
+            || !self.settings.auto_hide
+            || self.manual_hide
+        {
             return;
         }
         let mut pt = POINT::default();
@@ -1767,7 +1815,9 @@ unsafe extern "system" fn visual_wnd_proc(
         }
         if msg == app.wakeup_msg && app.wakeup_msg != 0 {
             app.manual_hide = false;
-            app.visible = true;
+            if !app.fullscreen_suppressed {
+                app.visible = true;
+            }
             app.apply_visibility();
             app.open_settings(None, None);
             return LRESULT(0);
@@ -1829,7 +1879,9 @@ unsafe extern "system" fn visual_wnd_proc(
                     app.show_tray_menu();
                 } else if evt == WM_LBUTTONUP {
                     app.manual_hide = false;
-                    app.visible = true;
+                    if !app.fullscreen_suppressed {
+                        app.visible = true;
+                    }
                     app.apply_visibility();
                 }
                 return LRESULT(0);
@@ -1840,7 +1892,11 @@ unsafe extern "system" fn visual_wnd_proc(
             }
             WM_TIMER if wparam.0 == TIMER_REVEAL_DWELL => {
                 app.cancel_dwell_timer();
-                if !app.visible && app.settings.auto_hide && !app.manual_hide {
+                if !app.visible
+                    && !app.fullscreen_suppressed
+                    && app.settings.auto_hide
+                    && !app.manual_hide
+                {
                     let mut pt = POINT::default();
                     if unsafe { GetCursorPos(&mut pt) }.is_ok()
                         && app.layout.reveal_rect.contains(pt.x, pt.y)
@@ -1867,7 +1923,21 @@ unsafe extern "system" fn visual_wnd_proc(
                         .iter()
                         .position(|r| r.contains(pt.x, pt.y));
                     if let Some(i) = on_any_hit {
-                        app.set_hover(Some(i), Some(pt));
+                        if app.is_cursor_on_hit_window(pt) {
+                            app.set_hover(Some(i), Some(pt));
+                            let id = unsafe {
+                                SetTimer(
+                                    Some(app.visual_hwnd),
+                                    TIMER_HOVER_LEAVE,
+                                    HOVER_LEAVE_GRACE_MS,
+                                    None,
+                                )
+                            };
+                            app.hover_leave_timer_active = id != 0;
+                        } else {
+                            // Another window (e.g. Settings or a menu) covers the dock here.
+                            app.set_hover(None, None);
+                        }
                         return LRESULT(0);
                     }
                     // Keep wave active while crossing gaps between icons (never blocks clicks!).
@@ -2029,6 +2099,7 @@ unsafe extern "system" fn hit_wnd_proc(
                         app.handle_pin_left_click(idx);
                     }
                 }
+                app.sync_hover_to_cursor();
                 return LRESULT(0);
             }
             WM_MBUTTONUP => {
@@ -2085,6 +2156,7 @@ unsafe extern "system" fn hit_wnd_proc(
                     }
                     _ => {}
                 }
+                app.sync_hover_to_cursor();
                 return LRESULT(0);
             }
             _ => {}
