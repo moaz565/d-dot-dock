@@ -24,18 +24,25 @@ pub struct TooltipWindow {
 
 impl TooltipWindow {
     pub fn new(hinstance: HINSTANCE) -> Option<Box<Self>> {
+        let class_name = to_wide(TIP_CLASS);
         let wc = WNDCLASSW {
             lpfnWndProc: Some(tip_wnd_proc),
             hInstance: hinstance,
-            lpszClassName: PCWSTR(to_wide(TIP_CLASS).as_ptr()),
+            lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
         };
-        unsafe { RegisterClassW(&wc) };
+        let atom = unsafe { RegisterClassW(&wc) };
+        if atom == 0
+            && unsafe { windows::Win32::Foundation::GetLastError() }
+                != windows::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS
+        {
+            return None;
+        }
 
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
-                PCWSTR(to_wide(TIP_CLASS).as_ptr()),
+                PCWSTR(class_name.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
                 0,

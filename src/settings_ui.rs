@@ -1,6 +1,7 @@
 use crate::autostart;
 use crate::config::{self, Settings};
 use crate::drag_drop::{DropEvent, DropTargetKind, OleDropTarget};
+use crate::hotkey;
 use crate::model::{
     ClickEffect, DockEdge, HoverEffect, LaunchEffect, PinItem, PinKind, VisibilityMode,
 };
@@ -54,6 +55,12 @@ const IDC_MAX_ZOOM: i32 = 2036;
 const IDC_APPLY_PREFS: i32 = 2037;
 const IDC_VIS_MODE: i32 = 2038;
 const IDC_AUTOSTART: i32 = 2039;
+const IDC_ANIM_SPEED: i32 = 2040;
+const IDC_REVEAL_DWELL: i32 = 2041;
+const IDC_HIDE_DELAY: i32 = 2042;
+const IDC_HOTKEY_ENABLED: i32 = 2043;
+const IDC_HOTKEY_MODS: i32 = 2044;
+const IDC_HOTKEY_KEY: i32 = 2045;
 const WM_APP_AUTOSTART_QUERY: u32 = 0x8000 + 41;
 const WM_APP_AUTOSTART_SET_DONE: u32 = 0x8000 + 42;
 
@@ -83,6 +90,12 @@ pub enum SettingsCommand {
         icon_dip: f32,
         gap_dip: f32,
         max_zoom: f32,
+        anim_speed_ms: u32,
+        reveal_dwell_ms: u32,
+        hide_delay_ms: u32,
+        hotkey_enabled: bool,
+        hotkey_mods: u32,
+        hotkey_vk: u32,
     },
     Closed,
 }
@@ -105,6 +118,12 @@ pub struct SettingsWindow {
     size_edit: HWND,
     gap_edit: HWND,
     zoom_edit: HWND,
+    anim_edit: HWND,
+    reveal_edit: HWND,
+    hide_edit: HWND,
+    hk_chk: HWND,
+    hk_mods_cb: HWND,
+    hk_key_edit: HWND,
     status: HWND,
     drop_zone: HWND,
     _drop_target: Option<IDropTarget>,
@@ -139,7 +158,13 @@ impl SettingsWindow {
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
         };
-        unsafe { RegisterClassW(&wc) };
+        let atom = unsafe { RegisterClassW(&wc) };
+        if atom == 0
+            && unsafe { windows::Win32::Foundation::GetLastError() }
+                != windows::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS
+        {
+            return None;
+        }
 
         // Tool window style: keeps Settings out of taskbar and Alt+Tab while still accepting focus.
         // Created hidden first, populated, then shown so it never flashes blank.
@@ -150,9 +175,9 @@ impl SettingsWindow {
                 PCWSTR(to_wide("Personal Dock — Settings").as_ptr()),
                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
                 160,
-                100,
+                80,
                 700,
-                575,
+                635,
                 None,
                 None,
                 Some(hinst),
@@ -513,12 +538,88 @@ impl SettingsWindow {
             IDC_MAX_ZOOM,
         );
 
+        mk_ctrl("STATIC", "Anim ms:", base, 280, 330, 58, 20, 0);
+        let anim_edit = mk_ctrl(
+            "EDIT",
+            "",
+            base | WS_BORDER.0 | WS_TABSTOP.0,
+            342,
+            326,
+            52,
+            24,
+            IDC_ANIM_SPEED,
+        );
+        mk_ctrl("STATIC", "Reveal ms:", base, 405, 330, 65, 20, 0);
+        let reveal_edit = mk_ctrl(
+            "EDIT",
+            "",
+            base | WS_BORDER.0 | WS_TABSTOP.0,
+            474,
+            326,
+            52,
+            24,
+            IDC_REVEAL_DWELL,
+        );
+        mk_ctrl("STATIC", "Hide ms:", base, 536, 330, 56, 20, 0);
+        let hide_edit = mk_ctrl(
+            "EDIT",
+            "",
+            base | WS_BORDER.0 | WS_TABSTOP.0,
+            596,
+            326,
+            56,
+            24,
+            IDC_HIDE_DELAY,
+        );
+
+        let hk_chk = mk_ctrl(
+            "BUTTON",
+            "Hotkey:",
+            base | BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
+            280,
+            362,
+            72,
+            24,
+            IDC_HOTKEY_ENABLED,
+        );
+        let hk_mods_cb = mk_ctrl(
+            "COMBOBOX",
+            "",
+            base | CBS_DROPDOWNLIST as u32 | WS_TABSTOP.0,
+            356,
+            360,
+            120,
+            140,
+            IDC_HOTKEY_MODS,
+        );
+        for (lbl, _) in hotkey::MOD_PRESETS {
+            unsafe {
+                SendMessageW(
+                    hk_mods_cb,
+                    CB_ADDSTRING,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(to_wide(lbl).as_ptr() as isize)),
+                );
+            }
+        }
+        mk_ctrl("STATIC", "Key:", base, 490, 364, 34, 20, 0);
+        let hk_key_edit = mk_ctrl(
+            "EDIT",
+            "",
+            base | WS_BORDER.0 | WS_TABSTOP.0,
+            526,
+            360,
+            80,
+            24,
+            IDC_HOTKEY_KEY,
+        );
+
         mk_ctrl(
             "BUTTON",
             "Apply Appearance & Effects",
             base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
             280,
-            330,
+            398,
             200,
             28,
             IDC_APPLY_PREFS,
@@ -528,7 +629,7 @@ impl SettingsWindow {
             "Open Settings Folder",
             base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
             495,
-            330,
+            398,
             175,
             28,
             IDC_OPEN_FOLDER,
@@ -539,7 +640,7 @@ impl SettingsWindow {
             "Lock items",
             base | BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
             280,
-            372,
+            440,
             110,
             24,
             IDC_LOCK,
@@ -549,18 +650,18 @@ impl SettingsWindow {
             "Start at sign-in",
             base | BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
             400,
-            372,
+            440,
             130,
             24,
             IDC_AUTOSTART,
         );
-        mk_ctrl("STATIC", "Mode:", base, 534, 376, 38, 20, 0);
+        mk_ctrl("STATIC", "Mode:", base, 534, 444, 38, 20, 0);
         let vis_cb = mk_ctrl(
             "COMBOBOX",
             "",
             base | CBS_DROPDOWNLIST as u32 | WS_TABSTOP.0,
             574,
-            372,
+            440,
             96,
             100,
             IDC_VIS_MODE,
@@ -581,7 +682,7 @@ impl SettingsWindow {
             notice.unwrap_or("Ready. Closing Settings does not exit the dock."),
             base,
             280,
-            412,
+            480,
             390,
             70,
             IDC_STATUS,
@@ -618,6 +719,12 @@ impl SettingsWindow {
             size_edit,
             gap_edit,
             zoom_edit,
+            anim_edit,
+            reveal_edit,
+            hide_edit,
+            hk_chk,
+            hk_mods_cb,
+            hk_key_edit,
             status,
             drop_zone,
             _drop_target: dt_opt,
@@ -768,6 +875,34 @@ impl SettingsWindow {
             let _ = SetWindowTextW(
                 self.zoom_edit,
                 PCWSTR(to_wide(&format!("{:.2}", settings.max_zoom)).as_ptr()),
+            );
+            let _ = SetWindowTextW(
+                self.anim_edit,
+                PCWSTR(to_wide(&settings.anim_speed_ms.to_string()).as_ptr()),
+            );
+            let _ = SetWindowTextW(
+                self.reveal_edit,
+                PCWSTR(to_wide(&settings.reveal_dwell_ms.to_string()).as_ptr()),
+            );
+            let _ = SetWindowTextW(
+                self.hide_edit,
+                PCWSTR(to_wide(&settings.hide_delay_ms.to_string()).as_ptr()),
+            );
+            SendMessageW(
+                self.hk_chk,
+                BM_SETCHECK,
+                Some(WPARAM(usize::from(settings.hotkey_enabled))),
+                Some(LPARAM(0)),
+            );
+            SendMessageW(
+                self.hk_mods_cb,
+                CB_SETCURSEL,
+                Some(WPARAM(hotkey::mods_to_preset_index(settings.hotkey_mods))),
+                Some(LPARAM(0)),
+            );
+            let _ = SetWindowTextW(
+                self.hk_key_edit,
+                PCWSTR(to_wide(&hotkey::vk_to_label(settings.hotkey_vk)).as_ptr()),
             );
         }
 
@@ -1101,6 +1236,46 @@ unsafe extern "system" fn settings_wnd_proc(
                             .parse::<f32>()
                             .unwrap_or(1.4)
                             .clamp(1.0, 2.2);
+                        let anim_speed_ms = get_edit_text(win.anim_edit)
+                            .trim()
+                            .parse::<u32>()
+                            .unwrap_or(160)
+                            .clamp(60, 600);
+                        let reveal_dwell_ms = get_edit_text(win.reveal_edit)
+                            .trim()
+                            .parse::<u32>()
+                            .unwrap_or(250)
+                            .clamp(50, 2000);
+                        let hide_delay_ms = get_edit_text(win.hide_edit)
+                            .trim()
+                            .parse::<u32>()
+                            .unwrap_or(600)
+                            .clamp(100, 5000);
+                        let hotkey_enabled = unsafe {
+                            SendMessageW(win.hk_chk, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0)))
+                                .0
+                        } == 1;
+                        let hm_idx = unsafe {
+                            SendMessageW(
+                                win.hk_mods_cb,
+                                CB_GETCURSEL,
+                                Some(WPARAM(0)),
+                                Some(LPARAM(0)),
+                            )
+                            .0
+                        }
+                        .max(0) as usize;
+                        let hotkey_mods = hotkey::preset_index_to_mods(hm_idx);
+                        let key_text = get_edit_text(win.hk_key_edit);
+                        let hotkey_vk = match hotkey::parse_vk_label(&key_text) {
+                            Some(vk) => vk,
+                            None => {
+                                win.set_status(
+                                    "Invalid hotkey key. Use Space, Tab, `, A-Z, 0-9, or F1-F12.",
+                                );
+                                return LRESULT(0);
+                            }
+                        };
                         let hover_effect = match h_idx {
                             0 => HoverEffect::None,
                             2 => HoverEffect::Swing,
@@ -1134,6 +1309,12 @@ unsafe extern "system" fn settings_wnd_proc(
                             icon_dip,
                             gap_dip,
                             max_zoom,
+                            anim_speed_ms,
+                            reveal_dwell_ms,
+                            hide_delay_ms,
+                            hotkey_enabled,
+                            hotkey_mods,
+                            hotkey_vk,
                         });
                         win.set_status("Applied appearance & effects.");
                     }

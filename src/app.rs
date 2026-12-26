@@ -237,44 +237,61 @@ pub struct DockApp {
 }
 
 impl DockApp {
-    pub fn new(wakeup_msg: u32, flags: StartupFlags) -> Result<Box<Self>, ()> {
-        let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None) }.map_err(|_| ())?.into();
+    pub fn new(wakeup_msg: u32, flags: StartupFlags) -> Result<Box<Self>, String> {
+        let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None) }
+            .map_err(|e| format!("GetModuleHandleW failed: {e}"))?
+            .into();
+
+        let register_class = |wc: &WNDCLASSW, name: &str| -> Result<(), String> {
+            let atom = unsafe { RegisterClassW(wc) };
+            if atom == 0 {
+                let err = unsafe { windows::Win32::Foundation::GetLastError() };
+                if err != windows::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS {
+                    return Err(format!("RegisterClassW({name}) failed: {err:?}"));
+                }
+            }
+            Ok(())
+        };
 
         let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+        // Keep wide class-name buffers alive until after RegisterClassW (and CreateWindowExW).
+        let visual_class_w = to_wide(VISUAL_CLASS);
+        let hit_class_w = to_wide(HIT_CLASS);
+        let gap_class_w = to_wide(GAP_DROP_CLASS);
+        let ovf_class_w = to_wide(OVERFLOW_CLASS);
+
         let wc_visual = WNDCLASSW {
             lpfnWndProc: Some(visual_wnd_proc),
             hInstance: hinstance,
             hCursor: arrow,
-            lpszClassName: PCWSTR(to_wide(VISUAL_CLASS).as_ptr()),
+            lpszClassName: PCWSTR(visual_class_w.as_ptr()),
             ..Default::default()
         };
         let wc_hit = WNDCLASSW {
             lpfnWndProc: Some(hit_wnd_proc),
             hInstance: hinstance,
             hCursor: arrow,
-            lpszClassName: PCWSTR(to_wide(HIT_CLASS).as_ptr()),
+            lpszClassName: PCWSTR(hit_class_w.as_ptr()),
             ..Default::default()
         };
         let wc_gap = WNDCLASSW {
             lpfnWndProc: Some(gap_drop_wnd_proc),
             hInstance: hinstance,
             hCursor: arrow,
-            lpszClassName: PCWSTR(to_wide(GAP_DROP_CLASS).as_ptr()),
+            lpszClassName: PCWSTR(gap_class_w.as_ptr()),
             ..Default::default()
         };
         let wc_ovf = WNDCLASSW {
             lpfnWndProc: Some(overflow_wnd_proc),
             hInstance: hinstance,
             hCursor: arrow,
-            lpszClassName: PCWSTR(to_wide(OVERFLOW_CLASS).as_ptr()),
+            lpszClassName: PCWSTR(ovf_class_w.as_ptr()),
             ..Default::default()
         };
-        unsafe {
-            RegisterClassW(&wc_visual);
-            RegisterClassW(&wc_hit);
-            RegisterClassW(&wc_gap);
-            RegisterClassW(&wc_ovf);
-        }
+        register_class(&wc_visual, VISUAL_CLASS)?;
+        register_class(&wc_hit, HIT_CLASS)?;
+        register_class(&wc_gap, GAP_DROP_CLASS)?;
+        register_class(&wc_ovf, OVERFLOW_CLASS)?;
 
         let cfg_path = config::settings_path();
         let outcome = config::load_settings_from(&cfg_path);
@@ -319,11 +336,12 @@ impl DockApp {
 
         let ex_visual =
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+        let visual_title_w = to_wide("Personal Dock");
         let visual_hwnd = unsafe {
             CreateWindowExW(
                 ex_visual,
-                PCWSTR(to_wide(VISUAL_CLASS).as_ptr()),
-                PCWSTR(to_wide("Personal Dock").as_ptr()),
+                PCWSTR(visual_class_w.as_ptr()),
+                PCWSTR(visual_title_w.as_ptr()),
                 WS_POPUP,
                 layout.visual_rect.left,
                 layout.visual_rect.top,
@@ -335,13 +353,13 @@ impl DockApp {
                 None,
             )
         }
-        .map_err(|_| ())?;
+        .map_err(|e| format!("CreateWindowExW({VISUAL_CLASS}) failed: {e}"))?;
 
         let ex_hit = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
         let gap_drop_hwnd = unsafe {
             CreateWindowExW(
                 ex_hit,
-                PCWSTR(to_wide(GAP_DROP_CLASS).as_ptr()),
+                PCWSTR(gap_class_w.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
                 layout.visual_rect.left,
@@ -354,11 +372,11 @@ impl DockApp {
                 None,
             )
         }
-        .map_err(|_| ())?;
+        .map_err(|e| format!("CreateWindowExW({GAP_DROP_CLASS}) failed: {e}"))?;
         let overflow_hwnd = unsafe {
             CreateWindowExW(
                 ex_hit,
-                PCWSTR(to_wide(OVERFLOW_CLASS).as_ptr()),
+                PCWSTR(ovf_class_w.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
                 0,
@@ -371,7 +389,7 @@ impl DockApp {
                 None,
             )
         }
-        .map_err(|_| ())?;
+        .map_err(|e| format!("CreateWindowExW({OVERFLOW_CLASS}) failed: {e}"))?;
         unsafe {
             let _ = SetLayeredWindowAttributes(gap_drop_hwnd, COLORREF(0), 1, LWA_ALPHA);
             let _ = SetLayeredWindowAttributes(overflow_hwnd, COLORREF(0), 1, LWA_ALPHA);
@@ -1333,9 +1351,19 @@ impl DockApp {
                     icon_dip,
                     gap_dip,
                     max_zoom,
+                    anim_speed_ms,
+                    reveal_dwell_ms,
+                    hide_delay_ms,
+                    hotkey_enabled,
+                    hotkey_mods,
+                    hotkey_vk,
                 } => {
                     let old_peak =
                         ((self.layout.icon_px as f32) * self.settings.max_zoom).ceil() as i32;
+                    let hotkey_changed = self.settings.hotkey_enabled != hotkey_enabled
+                        || self.settings.hotkey_mods != hotkey_mods
+                        || self.settings.hotkey_vk != hotkey_vk;
+
                     self.settings.edge = edge;
                     self.settings.hover_effect = hover_effect;
                     self.settings.click_effect = click_effect;
@@ -1345,6 +1373,30 @@ impl DockApp {
                     self.settings.icon_dip = icon_dip;
                     self.settings.gap_dip = gap_dip;
                     self.settings.max_zoom = max_zoom;
+                    self.settings.anim_speed_ms = anim_speed_ms;
+                    self.settings.reveal_dwell_ms = reveal_dwell_ms;
+                    self.settings.hide_delay_ms = hide_delay_ms;
+                    self.settings.hotkey_enabled = hotkey_enabled;
+                    self.settings.hotkey_mods = hotkey_mods;
+                    self.settings.hotkey_vk = hotkey_vk;
+
+                    if hotkey_changed && let Some(ref mut hk) = self.hotkey {
+                        if hotkey_enabled {
+                            if let Err(msg) = hk.register(hotkey_mods, hotkey_vk) {
+                                unsafe {
+                                    let _ = MessageBoxW(
+                                        Some(self.visual_hwnd),
+                                        PCWSTR(to_wide(&msg).as_ptr()),
+                                        PCWSTR(to_wide("Personal Dock — Hotkey Conflict").as_ptr()),
+                                        MB_OK | MB_ICONWARNING,
+                                    );
+                                }
+                            }
+                        } else {
+                            hk.unregister();
+                        }
+                    }
+
                     self.persist_settings();
                     let need_hit_rebuild = self.hit_windows.len() != self.settings.pins.len();
                     self.relayout(need_hit_rebuild);

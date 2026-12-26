@@ -27,8 +27,8 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, HWND_BROADCAST, MSG, PostMessageW, RegisterWindowMessageW,
-    TranslateMessage,
+    DispatchMessageW, GetMessageW, HWND_BROADCAST, MB_ICONERROR, MB_OK, MSG, MessageBoxW,
+    PostMessageW, RegisterWindowMessageW, TranslateMessage,
 };
 use windows::core::PCWSTR;
 
@@ -37,6 +37,19 @@ fn to_wide(s: &str) -> Vec<u16> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+fn show_startup_error(msg: &str) {
+    let title = to_wide("Personal Dock — Startup Error");
+    let body = to_wide(msg);
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(body.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
 }
 
 pub struct StartupFlags {
@@ -80,7 +93,10 @@ fn main() {
 
     let mutex: HANDLE = match unsafe { CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())) } {
         Ok(h) => h,
-        Err(_) => return,
+        Err(e) => {
+            show_startup_error(&format!("Failed to create single-instance mutex: {e}"));
+            return;
+        }
     };
 
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
@@ -95,13 +111,18 @@ fn main() {
     let _ = COINIT_APARTMENTTHREADED;
     let ole_ok = unsafe { OleInitialize(None) }.is_ok();
 
-    if let Ok(mut dock_app) = app::DockApp::new(wakeup_msg, flags) {
-        let mut msg = MSG::default();
-        while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
-            let _ = unsafe { TranslateMessage(&msg) };
-            unsafe { DispatchMessageW(&msg) };
+    match app::DockApp::new(wakeup_msg, flags) {
+        Ok(mut dock_app) => {
+            let mut msg = MSG::default();
+            while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+                let _ = unsafe { TranslateMessage(&msg) };
+                unsafe { DispatchMessageW(&msg) };
+            }
+            dock_app.cleanup();
         }
-        dock_app.cleanup();
+        Err(err) => {
+            show_startup_error(&err);
+        }
     }
 
     if ole_ok {

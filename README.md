@@ -5,13 +5,21 @@ No Electron, WebView, .NET, service, driver, or resident helper process.
 
 ## Features
 
-- **Native click-through architecture:** One `WS_EX_LAYERED | WS_EX_TRANSPARENT` visual window renders premultiplied BGRA icons, cached soft shadows, and high-contrast running indicators via `UpdateLayeredWindow`. Tiny `alpha = 1/255` hit-target windows sit strictly over each icon so gaps, shadows, indicators, and empty space always pass clicks and scroll events straight through to underlying apps.
+- **Native click-through architecture:** One `WS_EX_LAYERED | WS_EX_TRANSPARENT` visual window renders premultiplied BGRA icons, cached soft shadows, separators, and high-contrast running indicators via `UpdateLayeredWindow` (reusing a cached GDI DIB surface). Tiny `alpha = 1/255` hit-target windows sit strictly over each icon so gaps, shadows, indicators, and empty space pass clicks and scroll events straight through to underlying apps.
 - **Four edges:** Switch between Bottom, Top, Left, and Right at runtime from the tray (**Position**) or **Settings**. Automatically respects per-monitor DPI v2, work area, and auto-hide taskbar reveal strips.
 - **Overflow protection:** Shrinks icons down to 28 DIP before showing an overflow (`...`) menu so pins are never discarded.
-- **Pin types & management:** Supports local `.exe`, `.lnk` (preserving arguments & working dir), files, folders, and Store/MSIX packaged apps (`shell:AppsFolder` picker loaded on demand only). Includes Edit, Remove, Undo last removal, Lock, drag-to-reorder (`Esc` cancels, dragging off never deletes), and OLE drag & drop (Settings Add drop zone, temporary gap-drop overlay during active drags, **Open with** document drops, and PNG/ICO/TIF icon replacement stored locally).
-- **Effects & refresh-rate pacing:** Separate Hover (`None` / `Magnify` / `Swing`), Click (`None` / `Bounce`), and Launch (`None` / `Bounce`) effects. Honors Windows reduced-animation preference (`SPI_GETCLIENTAREAANIMATION`). Driven by a wakeable `DwmFlush` helper thread that sleeps completely (0% CPU) once motion settles.
-- **Delayed tooltips:** Native popup tooltip appears after 420 ms hover without stealing keyboard focus.
-- **Windows integration:** Running indicators (matched by AppUserModelID then resolved `.exe` path; excludes `DWMWA_CLOAKED` windows, hidden helpers, desktop, and self), smart left-click (launch / focus / multi-window menu), middle-click launch-again, visibility modes (`Always`, `Auto-hide` via passive `RIDEV_INPUTSINK` Raw Input while hidden, `Dodge` via `SetWinEventHook`), fullscreen suppression (`SHQueryUserNotificationState` + monitor-bounds check), configurable global hotkey (`Ctrl+Alt+Space` default), `TaskbarCreated` tray recovery, and opt-in Task Scheduler start at sign-in (off by default).
+- **Pin types & management:** Supports local `.exe`, `.lnk` (preserving arguments & working dir), files, folders, Store/MSIX packaged apps (`shell:AppsFolder` picker loaded on demand only), and **draggable separators** (horizontal on Left/Right docks, vertical on Top/Bottom docks). Includes Edit, Remove, Undo last removal, Lock, drag-to-reorder (`Esc` cancels, dragging off never deletes), and OLE drag & drop (Settings Add drop zone, temporary gap-drop overlay during active drags, **Open with** document drops, and PNG/ICO/TIF icon replacement stored locally).
+- **Smooth effects & refresh-rate pacing:** Continuous cursor-tracked raised-cosine wave magnification with anchor-free neighbor spreading, separate Hover (`None` / `Magnify` / `Swing`), Click (`None` / `Bounce`), and Launch (`None` / `Bounce`) effects. Honors Windows reduced-animation preference (`SPI_GETCLIENTAREAANIMATION`). Driven by a wakeable `DwmFlush` helper thread that sleeps completely (0% CPU) once motion settles.
+- **No hover popup clutter:** Hovering magnifies cleanly with a standard arrow cursor and no black tooltip label box.
+- **Windows integration:**
+  - Running indicators (matched by `AppUserModelID` first, then resolved `.exe` path, plus Windows 11 redirect stubs like `notepad.exe`/`calc.exe`; excludes `DWMWA_CLOAKED` windows, hidden helpers, desktop, and self).
+  - Smart left-click (launch / focus / multi-window menu) and middle-click launch-again.
+  - Visibility modes: `Always`, `Auto-hide` (passive `RIDEV_INPUTSINK` Raw Input only while hidden), and `Dodge` (event-driven via `SetWinEventHook`).
+  - Fullscreen suppression (`SHQueryUserNotificationState` + monitor-bounds check; distinguishes maximized windows from fullscreen, preserves prior state during Alt+Tab/Task View, and restores immediately on desktop/taskbar via 3-finger swipe down or `Win+D`).
+  - Configurable global hotkey (`Ctrl+Alt+Space` default) with conflict detection (leaves existing app registrations untouched).
+  - `TaskbarCreated` tray icon recovery.
+  - Opt-in **Start at sign-in** via **Task Scheduler XML** (`PersonalDock_AutoStart`): current user only, `InteractiveToken`, `LeastPrivilege`, runs on battery and never stops on battery, no execution time limit (`PT0S`), no logon delay (`PT0S`), no duplicate instances (`IgnoreNew`), and full executable path in `<Command>` (handles spaces properly). Works from a standard non-admin session.
+  - Clear Win32 `MessageBoxW` error dialogs if startup fails or a hotkey conflicts.
 
 ## Build & Run
 
@@ -23,11 +31,18 @@ cargo build --release
 .\target\release\nexus-dock.exe
 ```
 
-Optional flags:
+Optional CLI flags:
 - `--settings` — open Settings on launch
 - `--hidden` — start hidden with Raw Input reveal enabled
 - `--seed-fixture` — seed the 20-pin benchmark fixture if `settings.toml` does not exist yet
 - `--bench-startup` — write `startup_to_first_present_ms` to `%TEMP%\personal-dock-bench.txt`
+
+## Settings Controls
+
+Right-click the tray icon → **Settings** (tool window style — hidden from taskbar and Alt+Tab, accepts keyboard focus normally, closing it leaves the dock running):
+- **Pins:** Add File / Folder / App / Separator, Edit (label, target/AUMID, arguments, work dir, custom icon), Move Up / Down, Remove, Undo Remove, OLE Add drop zone.
+- **Appearance & Effects:** Edge, Hover / Click / Launch effects, Icon DIP, Gap, Zoom, **Anim ms**, **Reveal ms**, **Hide ms**, **Global Hotkey** (enable checkbox, modifier preset, key name: `Space`, `Tab`, `` ` ``, `A`–`Z`, `0`–`9`, `F1`–`F12`).
+- **System:** Lock items, **Start at sign-in** (queried and updated off the UI thread so Settings opens immediately), Mode (`Always` / `Auto-hide` / `Dodge`), Open Settings Folder.
 
 ## Configuration Reference
 
