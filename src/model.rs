@@ -107,6 +107,7 @@ pub enum PinKind {
     #[default]
     Path,
     PackagedApp,
+    Separator,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,10 +155,28 @@ impl PinItem {
         }
     }
 
+    pub fn new_separator() -> Self {
+        Self {
+            id: generate_pin_id(),
+            label: "— Separator —".to_string(),
+            kind: PinKind::Separator,
+            target: String::new(),
+            args: String::new(),
+            work_dir: String::new(),
+            aumid: String::new(),
+            icon_override: String::new(),
+        }
+    }
+
+    pub fn is_separator(&self) -> bool {
+        self.kind == PinKind::Separator
+    }
+
     pub fn source_key(&self) -> &str {
         match self.kind {
             PinKind::PackagedApp => &self.aumid,
             PinKind::Path => &self.target,
+            PinKind::Separator => "",
         }
     }
 }

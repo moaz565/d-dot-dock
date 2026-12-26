@@ -26,6 +26,7 @@ const IDC_LIST: i32 = 2001;
 const IDC_ADD_FILE: i32 = 2002;
 const IDC_ADD_FOLDER: i32 = 2003;
 const IDC_ADD_APP: i32 = 2004;
+const IDC_ADD_SEP: i32 = 2005;
 const IDC_EDIT_LABEL: i32 = 2010;
 const IDC_EDIT_TARGET: i32 = 2011;
 const IDC_EDIT_ARGS: i32 = 2012;
@@ -282,13 +283,23 @@ impl SettingsWindow {
 
         let drop_zone = mk_ctrl(
             "STATIC",
-            "   Drop files, folders, or shortcuts here to pin them",
+            " Drop files here to pin",
             base | WS_BORDER.0 | 0x0200,
             16,
             436,
-            245,
+            150,
             46,
             IDC_DROP_ZONE,
+        );
+        mk_ctrl(
+            "BUTTON",
+            "Add Separator",
+            base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
+            172,
+            444,
+            89,
+            30,
+            IDC_ADD_SEP,
         );
 
         // Right column: pin editor
@@ -924,6 +935,14 @@ unsafe extern "system" fn settings_wnd_proc(
                             )));
                             win.set_status("Added packaged app pin.");
                         }
+                    }
+                    IDC_ADD_SEP => {
+                        if win.locked {
+                            win.set_status("Dock is locked. Unlock to add separators.");
+                            return LRESULT(0);
+                        }
+                        win.send(SettingsCommand::AddPin(PinItem::new_separator()));
+                        win.set_status("Added separator — drag it on the dock to position it.");
                     }
                     IDC_BROWSE_ICON => {
                         if let Some(p) = shell::pick_file(hwnd, true) {

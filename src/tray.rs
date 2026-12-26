@@ -17,6 +17,7 @@ pub const WM_APP_TRAY: u32 = 0x8000 + 10;
 
 pub const CMD_SETTINGS: usize = 1000;
 pub const CMD_ADD_ITEM: usize = 1001;
+pub const CMD_ADD_SEPARATOR: usize = 1006;
 pub const CMD_SHOW_HIDE: usize = 1002;
 pub const CMD_LOCK_ITEMS: usize = 1003;
 pub const CMD_AUTO_HIDE_TOGGLE: usize = 1004;
@@ -119,6 +120,7 @@ impl TrayIcon {
 
         let settings_label = to_wide("Settings");
         let add_label = to_wide("Add item...");
+        let sep_label = to_wide("Add separator");
         let show_label = to_wide(if is_visible { "Hide" } else { "Show" });
         let lock_label = to_wide("Lock items");
         let edge_label = to_wide("Position");
@@ -139,6 +141,12 @@ impl TrayIcon {
                 MF_STRING
             };
             let _ = AppendMenuW(hmenu, add_flag, CMD_ADD_ITEM, PCWSTR(add_label.as_ptr()));
+            let _ = AppendMenuW(
+                hmenu,
+                add_flag,
+                CMD_ADD_SEPARATOR,
+                PCWSTR(sep_label.as_ptr()),
+            );
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_SHOW_HIDE, PCWSTR(show_label.as_ptr()));
             let lock_flag = if locked {
                 MF_STRING | MF_CHECKED

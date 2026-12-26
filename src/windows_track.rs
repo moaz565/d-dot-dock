@@ -252,6 +252,7 @@ fn query_window_aumid(hwnd: HWND) -> Option<String> {
 /// Ordinary documents/folders are NOT marked as running just because their handler is open.
 pub fn window_matches_pin(win: &TrackedWindow, pin: &PinItem) -> bool {
     match pin.kind {
+        PinKind::Separator => false,
         PinKind::PackagedApp => {
             !pin.aumid.is_empty()
                 && !win.aumid.is_empty()

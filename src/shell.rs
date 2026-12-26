@@ -49,6 +49,7 @@ fn quote_arg_if_needed(path: &str) -> String {
 /// Launches a pin using shell APIs with explicit parameters (never assembles a command string).
 pub fn launch_pin(pin: &PinItem, open_with_file: Option<&str>) {
     match pin.kind {
+        PinKind::Separator => {}
         PinKind::PackagedApp => {
             let aumid = if !pin.aumid.is_empty() {
                 &pin.aumid
@@ -161,6 +162,7 @@ pub fn load_pin_icon_cached(pin: &PinItem, desired_px: i32, seed: u32) -> BgraIm
 
 fn load_shell_icon_for_pin(pin: &PinItem, desired_px: i32, seed: u32) -> BgraImage {
     let parsing_name = match pin.kind {
+        PinKind::Separator => return BgraImage::new(16, 16),
         PinKind::PackagedApp => format!("shell:AppsFolder\\{}", pin.aumid),
         PinKind::Path => pin.target.clone(),
     };
@@ -418,6 +420,7 @@ fn pwstr_to_string(p: PWSTR) -> String {
 /// Returns true if a pin looks like an executable/app that can accept "Open with" drops.
 pub fn pin_accepts_open_with(pin: &PinItem) -> bool {
     match pin.kind {
+        PinKind::Separator => false,
         PinKind::PackagedApp => true,
         PinKind::Path => {
             let ext = Path::new(&pin.target)

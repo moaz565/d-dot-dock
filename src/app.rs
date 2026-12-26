@@ -15,10 +15,10 @@ use crate::settings_ui::{SettingsCommand, SettingsWindow};
 use crate::shell::{self, to_wide};
 use crate::tooltip::TooltipWindow;
 use crate::tray::{
-    CMD_ADD_ITEM, CMD_AUTO_HIDE_TOGGLE, CMD_COMPARE_SINGLE_LAYER, CMD_EDGE_BOTTOM, CMD_EDGE_LEFT,
-    CMD_EDGE_RIGHT, CMD_EDGE_TOP, CMD_EXIT, CMD_LOCK_ITEMS, CMD_SETTINGS, CMD_SHOW_HIDE,
-    PIN_CMD_EDIT, PIN_CMD_LAUNCH_AGAIN, PIN_CMD_OPEN, PIN_CMD_REMOVE, PIN_CMD_UNDO, TrayIcon,
-    WM_APP_TRAY,
+    CMD_ADD_ITEM, CMD_ADD_SEPARATOR, CMD_AUTO_HIDE_TOGGLE, CMD_COMPARE_SINGLE_LAYER,
+    CMD_EDGE_BOTTOM, CMD_EDGE_LEFT, CMD_EDGE_RIGHT, CMD_EDGE_TOP, CMD_EXIT, CMD_LOCK_ITEMS,
+    CMD_SETTINGS, CMD_SHOW_HIDE, PIN_CMD_EDIT, PIN_CMD_LAUNCH_AGAIN, PIN_CMD_OPEN, PIN_CMD_REMOVE,
+    PIN_CMD_UNDO, TrayIcon, WM_APP_TRAY,
 };
 use crate::windows_track::{self, TrackedWindow, WinEventTracker};
 use std::mem::size_of;
@@ -619,11 +619,19 @@ impl DockApp {
         let mut transforms = Vec::with_capacity(n);
         let mut grows = Vec::with_capacity(n);
         for idx in 0..n {
-            let t = self
-                .effects
-                .transform_for(idx, now, base_sz, self.settings.hover_effect);
+            let is_sep = self
+                .settings
+                .pins
+                .get(idx)
+                .is_some_and(PinItem::is_separator);
+            let t = if is_sep {
+                (1.0, 0, 0)
+            } else {
+                self.effects
+                    .transform_for(idx, now, base_sz, self.settings.hover_effect)
+            };
             let draw_sz = ((base_sz as f32) * t.0).round().max(16.0) as i32;
-            grows.push(draw_sz - base_sz);
+            grows.push(if is_sep { 0 } else { draw_sz - base_sz });
             transforms.push((t, draw_sz));
         }
 
@@ -666,6 +674,16 @@ impl DockApp {
                     rel_x = rel_x - grow - cross_inward;
                     rel_y = rel_y - grow / 2 + spread + swing_main;
                 }
+            }
+
+            let is_sep = self
+                .settings
+                .pins
+                .get(idx)
+                .is_some_and(PinItem::is_separator);
+            if is_sep {
+                self.draw_separator(&mut canvas, hit, spread);
+                continue;
             }
 
             // Blit shadow behind the icon (pre-rendered, zero per-frame blur).
@@ -761,6 +779,57 @@ impl DockApp {
         if self.bench_startup && !self.bench_logged {
             self.bench_logged = true;
             log_startup_timing();
+        }
+    }
+
+    fn draw_separator(&self, canvas: &mut BgraImage, hit: &crate::model::RectPx, spread: i32) {
+        let cw = canvas.width as i32;
+        let ch = canvas.height as i32;
+        let horiz = self.layout.edge.is_horizontal();
+        if horiz {
+            // Vertical divider line on Top/Bottom docks.
+            let cx = hit.left + hit.width() / 2 - self.layout.visual_rect.left + spread;
+            let y0 = hit.top - self.layout.visual_rect.top + (hit.height() as f32 * 0.16) as i32;
+            let y1 = hit.bottom - self.layout.visual_rect.top - (hit.height() as f32 * 0.16) as i32;
+            for y in y0..y1 {
+                if y < 0 || y >= ch {
+                    continue;
+                }
+                for dx in -1..=1 {
+                    let x = cx + dx;
+                    if x < 0 || x >= cw {
+                        continue;
+                    }
+                    let idx = ((y * cw + x) * 4) as usize;
+                    if dx == 0 {
+                        canvas.pixels[idx..idx + 4].copy_from_slice(&[235, 235, 235, 210]);
+                    } else {
+                        canvas.pixels[idx..idx + 4].copy_from_slice(&[0, 0, 0, 95]);
+                    }
+                }
+            }
+        } else {
+            // Horizontal divider line on Left/Right docks (matches Nexus reference).
+            let cy = hit.top + hit.height() / 2 - self.layout.visual_rect.top + spread;
+            let x0 = hit.left - self.layout.visual_rect.left + (hit.width() as f32 * 0.14) as i32;
+            let x1 = hit.right - self.layout.visual_rect.left - (hit.width() as f32 * 0.14) as i32;
+            for x in x0..x1 {
+                if x < 0 || x >= cw {
+                    continue;
+                }
+                for dy in -1..=1 {
+                    let y = cy + dy;
+                    if y < 0 || y >= ch {
+                        continue;
+                    }
+                    let idx = ((y * cw + x) * 4) as usize;
+                    if dy == 0 {
+                        canvas.pixels[idx..idx + 4].copy_from_slice(&[235, 235, 235, 210]);
+                    } else {
+                        canvas.pixels[idx..idx + 4].copy_from_slice(&[0, 0, 0, 95]);
+                    }
+                }
+            }
         }
     }
 
@@ -866,6 +935,9 @@ impl DockApp {
         let Some(pin) = self.settings.pins.get(idx).cloned() else {
             return;
         };
+        if pin.is_separator() {
+            return;
+        }
         let matches: Vec<TrackedWindow> = self
             .tracked_windows
             .iter()
@@ -1515,6 +1587,16 @@ impl DockApp {
                     self.sync_settings_ui();
                 }
             }
+            CMD_ADD_SEPARATOR => {
+                if !self.settings.locked {
+                    self.settings.pins.push(PinItem::new_separator());
+                    self.persist_settings();
+                    self.reload_icons();
+                    self.visible = true;
+                    self.relayout(true);
+                    self.sync_settings_ui();
+                }
+            }
             CMD_SHOW_HIDE => {
                 self.visible = !self.visible;
                 self.manual_hide = !self.visible;
@@ -1738,6 +1820,7 @@ unsafe extern "system" fn visual_wnd_proc(
                 if let Some(idx) = app.tooltip_pending_idx
                     && let (Some(pin), Some(rect)) =
                         (app.settings.pins.get(idx), app.layout.hit_rects.get(idx))
+                    && !pin.is_separator()
                     && let Some(ref mut tip) = app.tooltip
                 {
                     tip.show_for(
@@ -1925,7 +2008,9 @@ unsafe extern "system" fn hit_wnd_proc(
                 return LRESULT(0);
             }
             WM_MBUTTONUP => {
-                if let Some(pin) = app.settings.pins.get(idx) {
+                if let Some(pin) = app.settings.pins.get(idx)
+                    && !pin.is_separator()
+                {
                     app.effects.trigger_launch_bounce(
                         idx,
                         app.settings.launch_effect,
