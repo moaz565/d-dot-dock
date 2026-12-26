@@ -347,28 +347,38 @@ pub fn is_rect_fullscreen(win_rect: RectPx, monitor_rect: RectPx) -> bool {
         && win_rect.bottom >= monitor_rect.bottom
 }
 
+/// Shell UI / desktop / Alt+Tab / Task View classes that must never trigger fullscreen suppression.
+pub fn is_shell_overlay_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "XamlExplorerHostIslandWindow"
+            | "MultitaskingViewFrame"
+            | "ForegroundStaging"
+            | "Windows.UI.Core.CoreWindow"
+            | "TaskListThumbnailWnd"
+    )
+}
+
 /// Detects fullscreen foreground apps (including borderless games/video) using BOTH
 /// `SHQueryUserNotificationState` and monitor-bounds comparison (never confusing maximized).
 pub fn is_foreground_fullscreen() -> bool {
-    if let Ok(state) = unsafe { SHQueryUserNotificationState() }
-        && (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY)
-    {
-        // Double-check against foreground bounds so a stray busy state doesn't hide forever.
-        let fg = unsafe { GetForegroundWindow() };
-        if !fg.0.is_null() && is_hwnd_covering_monitor(fg) {
-            return true;
-        }
-    }
     let fg = unsafe { GetForegroundWindow() };
     if fg.0.is_null() {
         return false;
     }
     let cls = get_class_name(fg);
-    if matches!(
-        cls.as_str(),
-        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-    ) {
+    if is_shell_overlay_class(&cls) {
         return false;
+    }
+    if let Ok(state) = unsafe { SHQueryUserNotificationState() }
+        && (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY)
+        && is_hwnd_covering_monitor(fg)
+    {
+        return true;
     }
     is_hwnd_covering_monitor(fg)
 }
@@ -489,6 +499,14 @@ mod tests {
         };
         assert!(!is_rect_fullscreen(maximized, mon));
         assert!(is_rect_fullscreen(fullscreen, mon));
+    }
+
+    #[test]
+    fn shell_overlays_excluded_from_fullscreen() {
+        assert!(is_shell_overlay_class("XamlExplorerHostIslandWindow"));
+        assert!(is_shell_overlay_class("MultitaskingViewFrame"));
+        assert!(is_shell_overlay_class("Shell_TrayWnd"));
+        assert!(!is_shell_overlay_class("Notepad"));
     }
 
     #[test]
