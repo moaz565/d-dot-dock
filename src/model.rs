@@ -278,6 +278,8 @@ pub fn compute_layout(
     let bounce_pad = ((icon_px as f32) * 0.30).ceil() as i32;
     // Reserve BOTH peak zoom AND peak bounce simultaneously so clicking a magnified icon never clips.
     let extra_cross = extra_zoom + bounce_pad + 4;
+    // Reserve horizontal/vertical room for neighbor spreading (hovered + ~2 neighbors each side).
+    let extra_spread_main = extra_zoom * 3;
 
     let taskbar_guard = if auto_hide_taskbar_on_edge {
         (8.0 * scale).round() as i32
@@ -285,7 +287,7 @@ pub fn compute_layout(
         0
     };
 
-    let visual_main = (content_main + extra_zoom + shadow_pad_px * 2).min(span_avail);
+    let visual_main = (content_main + extra_spread_main + shadow_pad_px * 2).min(span_avail);
     let visual_cross = (icon_px + extra_cross + shadow_pad_px * 2).min(cross_avail);
 
     let (visual_rect, icons_start_main, icons_cross_pos, reveal_rect) = match metrics.edge {

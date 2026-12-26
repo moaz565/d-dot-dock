@@ -53,6 +53,8 @@ const IDC_MAX_ZOOM: i32 = 2036;
 const IDC_APPLY_PREFS: i32 = 2037;
 const IDC_VIS_MODE: i32 = 2038;
 const IDC_AUTOSTART: i32 = 2039;
+const WM_APP_AUTOSTART_QUERY: u32 = 0x8000 + 41;
+const WM_APP_AUTOSTART_SET_DONE: u32 = 0x8000 + 42;
 
 const IDC_APP_LIST: i32 = 2101;
 const IDC_APP_OK: i32 = 2102;
@@ -107,6 +109,7 @@ pub struct SettingsWindow {
     _drop_target: Option<IDropTarget>,
     pins_snapshot: Vec<PinItem>,
     locked: bool,
+    autostart_known: Option<bool>,
     can_undo: bool,
     selected: Option<usize>,
     cmd_tx: Sender<SettingsCommand>,
@@ -137,12 +140,14 @@ impl SettingsWindow {
         };
         unsafe { RegisterClassW(&wc) };
 
+        // Tool window style: keeps Settings out of taskbar and Alt+Tab while still accepting focus.
+        // Created hidden first, populated, then shown so it never flashes blank.
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW,
                 PCWSTR(class_name.as_ptr()),
                 PCWSTR(to_wide("Personal Dock — Settings").as_ptr()),
-                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
                 160,
                 100,
                 700,
@@ -607,6 +612,7 @@ impl SettingsWindow {
             _drop_target: dt_opt,
             pins_snapshot: settings.pins.clone(),
             locked: settings.locked,
+            autostart_known: None,
             can_undo,
             selected: None,
             cmd_tx,
@@ -614,6 +620,7 @@ impl SettingsWindow {
             notify_msg,
         });
 
+        win.sync_state(settings, can_undo);
         let ptr: *mut SettingsWindow = &mut *win;
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
@@ -621,7 +628,19 @@ impl SettingsWindow {
             let _ = SetForegroundWindow(hwnd);
         }
 
-        win.sync_state(settings, can_undo);
+        // Query Task Scheduler off the UI thread so Settings opens instantaneously.
+        let hwnd_raw = hwnd.0 as usize;
+        std::thread::spawn(move || {
+            let enabled = autostart::is_enabled();
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(HWND(hwnd_raw as *mut _)),
+                    WM_APP_AUTOSTART_QUERY,
+                    WPARAM(usize::from(enabled)),
+                    LPARAM(0),
+                );
+            }
+        });
         Some(win)
     }
 
@@ -675,12 +694,14 @@ impl SettingsWindow {
                 Some(WPARAM(usize::from(settings.locked))),
                 Some(LPARAM(0)),
             );
-            SendMessageW(
-                self.autostart_chk,
-                BM_SETCHECK,
-                Some(WPARAM(usize::from(autostart::is_enabled()))),
-                Some(LPARAM(0)),
-            );
+            if let Some(enabled) = self.autostart_known {
+                SendMessageW(
+                    self.autostart_chk,
+                    BM_SETCHECK,
+                    Some(WPARAM(usize::from(enabled))),
+                    Some(LPARAM(0)),
+                );
+            }
             let v_idx = match settings.visibility_mode {
                 VisibilityMode::Always => 0,
                 VisibilityMode::AutoHide => 1,
@@ -993,24 +1014,20 @@ unsafe extern "system" fn settings_wnd_proc(
                             )
                             .0
                         } == 1;
-                        match autostart::set_enabled(checked) {
-                            Ok(()) => win.set_status(if checked {
-                                "Start at sign-in enabled (Task Scheduler)."
-                            } else {
-                                "Start at sign-in removed."
-                            }),
-                            Err(e) => {
-                                win.set_status(&e);
-                                unsafe {
-                                    SendMessageW(
-                                        win.autostart_chk,
-                                        BM_SETCHECK,
-                                        Some(WPARAM(usize::from(autostart::is_enabled()))),
-                                        Some(LPARAM(0)),
-                                    );
-                                }
+                        win.set_status("Updating Task Scheduler...");
+                        let hwnd_raw = hwnd.0 as usize;
+                        std::thread::spawn(move || {
+                            let ok = autostart::set_enabled(checked).is_ok();
+                            let actual = autostart::is_enabled();
+                            unsafe {
+                                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                    Some(HWND(hwnd_raw as *mut _)),
+                                    WM_APP_AUTOSTART_SET_DONE,
+                                    WPARAM(usize::from(actual)),
+                                    LPARAM(isize::from(ok)),
+                                );
                             }
-                        }
+                        });
                     }
                     IDC_APPLY_PREFS => {
                         let e_idx = unsafe {
@@ -1103,6 +1120,42 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                     IDC_OPEN_FOLDER => shell::open_folder(&config::settings_dir()),
                     _ => {}
+                }
+                return LRESULT(0);
+            }
+            WM_APP_AUTOSTART_QUERY => {
+                let enabled = wparam.0 != 0;
+                win.autostart_known = Some(enabled);
+                unsafe {
+                    SendMessageW(
+                        win.autostart_chk,
+                        BM_SETCHECK,
+                        Some(WPARAM(usize::from(enabled))),
+                        Some(LPARAM(0)),
+                    );
+                }
+                return LRESULT(0);
+            }
+            WM_APP_AUTOSTART_SET_DONE => {
+                let actual = wparam.0 != 0;
+                let ok = lparam.0 != 0;
+                win.autostart_known = Some(actual);
+                unsafe {
+                    SendMessageW(
+                        win.autostart_chk,
+                        BM_SETCHECK,
+                        Some(WPARAM(usize::from(actual))),
+                        Some(LPARAM(0)),
+                    );
+                }
+                if ok {
+                    win.set_status(if actual {
+                        "Start at sign-in enabled (Task Scheduler)."
+                    } else {
+                        "Start at sign-in removed."
+                    });
+                } else {
+                    win.set_status("Task Scheduler denied registration.");
                 }
                 return LRESULT(0);
             }

@@ -64,8 +64,9 @@ impl EffectsState {
                 let dist = (i as isize - h as isize).unsigned_abs();
                 match dist {
                     0 => max_zoom,
-                    1 => 1.0 + (max_zoom - 1.0) * 0.45,
-                    2 => 1.0 + (max_zoom - 1.0) * 0.14,
+                    1 => 1.0 + (max_zoom - 1.0) * 0.62,
+                    2 => 1.0 + (max_zoom - 1.0) * 0.26,
+                    3 => 1.0 + (max_zoom - 1.0) * 0.08,
                     _ => 1.0,
                 }
             } else {
@@ -142,13 +143,13 @@ impl EffectsState {
             .unwrap_or(1.0 / 144.0);
         self.last_tick = Some(now);
 
-        let tau = (anim_speed_ms.max(60) as f32 / 1000.0) * 0.38;
+        let tau = (anim_speed_ms.max(60) as f32 / 1000.0) * 0.26;
         let alpha = 1.0 - (-dt / tau).exp();
         let mut active = false;
 
         for (i, item) in self.items.iter_mut().enumerate() {
             let diff = item.target_scale - item.scale;
-            if diff.abs() > 0.002 {
+            if diff.abs() > 0.0015 {
                 item.scale += diff * alpha;
                 active = true;
             } else {

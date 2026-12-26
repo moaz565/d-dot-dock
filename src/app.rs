@@ -31,8 +31,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HGDIOBJ,
-    SelectObject,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, HDC,
+    HGDIOBJ, SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{IDropTarget, RegisterDragDrop, RevokeDragDrop};
@@ -58,8 +58,10 @@ use windows::core::PCWSTR;
 const TIMER_REVEAL_DWELL: usize = 1;
 const TIMER_TOOLTIP_DELAY: usize = 2;
 const TIMER_WIN_COALESCE: usize = 3;
+const TIMER_HOVER_LEAVE: usize = 4;
 const TOOLTIP_DELAY_MS: u32 = 420;
 const WIN_COALESCE_MS: u32 = 120;
+const HOVER_LEAVE_GRACE_MS: u32 = 45;
 
 const WM_APP_SETTINGS: u32 = 0x8000 + 20;
 const WM_APP_DROP: u32 = 0x8000 + 21;
@@ -80,6 +82,94 @@ struct HitWindow {
     hwnd: HWND,
     ctx: *mut HitContext,
     _drop_target: Option<IDropTarget>,
+}
+
+struct CachedSurface {
+    hdc_mem: HDC,
+    hbitmap: HBITMAP,
+    old_obj: HGDIOBJ,
+    bits: *mut core::ffi::c_void,
+    width: u32,
+    height: u32,
+}
+
+impl CachedSurface {
+    fn new() -> Self {
+        Self {
+            hdc_mem: HDC::default(),
+            hbitmap: HBITMAP::default(),
+            old_obj: HGDIOBJ::default(),
+            bits: null_mut(),
+            width: 0,
+            height: 0,
+        }
+    }
+
+    fn ensure(&mut self, hdc_screen: HDC, w: u32, h: u32) -> bool {
+        if self.width == w && self.height == h && !self.bits.is_null() {
+            return true;
+        }
+        self.destroy();
+        let hdc_mem = unsafe { CreateCompatibleDC(Some(hdc_screen)) };
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = null_mut();
+        let Ok(dib) =
+            (unsafe { CreateDIBSection(Some(hdc_mem), &bi, DIB_RGB_COLORS, &mut bits, None, 0) })
+        else {
+            let _ = unsafe { DeleteDC(hdc_mem) };
+            return false;
+        };
+        if bits.is_null() {
+            let _ = unsafe { DeleteObject(HGDIOBJ(dib.0)) };
+            let _ = unsafe { DeleteDC(hdc_mem) };
+            return false;
+        }
+        let old_obj = unsafe { SelectObject(hdc_mem, HGDIOBJ(dib.0)) };
+        self.hdc_mem = hdc_mem;
+        self.hbitmap = dib;
+        self.old_obj = old_obj;
+        self.bits = bits;
+        self.width = w;
+        self.height = h;
+        true
+    }
+
+    fn destroy(&mut self) {
+        if !self.hdc_mem.0.is_null() {
+            if !self.old_obj.0.is_null() {
+                unsafe {
+                    let _ = SelectObject(self.hdc_mem, self.old_obj);
+                }
+                self.old_obj = HGDIOBJ::default();
+            }
+            if !self.hbitmap.0.is_null() {
+                let _ = unsafe { DeleteObject(HGDIOBJ(self.hbitmap.0)) };
+                self.hbitmap = HBITMAP::default();
+            }
+            let _ = unsafe { DeleteDC(self.hdc_mem) };
+            self.hdc_mem = HDC::default();
+        }
+        self.bits = null_mut();
+        self.width = 0;
+        self.height = 0;
+    }
+}
+
+impl Drop for CachedSurface {
+    fn drop(&mut self) {
+        self.destroy();
+    }
 }
 
 struct DragReorderState {
@@ -108,6 +198,8 @@ pub struct DockApp {
     tooltip: Option<Box<TooltipWindow>>,
     tooltip_timer_active: bool,
     tooltip_pending_idx: Option<usize>,
+    hover_leave_timer_active: bool,
+    surface: CachedSurface,
     pacer: Option<FramePacer>,
     effects: EffectsState,
     reduced_motion: bool,
@@ -339,6 +431,8 @@ impl DockApp {
             tooltip,
             tooltip_timer_active: false,
             tooltip_pending_idx: None,
+            hover_leave_timer_active: false,
+            surface: CachedSurface::new(),
             pacer,
             effects,
             reduced_motion,
@@ -514,13 +608,43 @@ impl DockApp {
         let now = Instant::now();
         let pad = self.layout.shadow_pad_px;
         let base_sz = self.layout.icon_px;
+        let n = self.layout.hit_rects.len();
+
+        // Collect per-icon animation transforms and compute smooth neighbor spreading along the dock axis.
+        let mut transforms = Vec::with_capacity(n);
+        let mut grows = Vec::with_capacity(n);
+        for idx in 0..n {
+            let t = self
+                .effects
+                .transform_for(idx, now, base_sz, self.settings.hover_effect);
+            let draw_sz = ((base_sz as f32) * t.0).round().max(16.0) as i32;
+            grows.push(draw_sz - base_sz);
+            transforms.push((t, draw_sz));
+        }
+
+        // Spread neighbors outward from the hovered icon (or center if none) so magnified icons never overlap.
+        let mut spread_offsets = vec![0i32; n];
+        if n > 1 && grows.iter().any(|&g| g > 0) {
+            let anchor = self.effects.hovered.unwrap_or(n / 2).min(n - 1);
+            let anchor_half = grows[anchor] / 2;
+            let mut acc_right = anchor_half;
+            for i in (anchor + 1)..n {
+                let g = grows[i];
+                spread_offsets[i] = acc_right + g / 2;
+                acc_right += g;
+            }
+            let mut acc_left = anchor_half;
+            for i in (0..anchor).rev() {
+                let g = grows[i];
+                spread_offsets[i] = -(acc_left + g / 2);
+                acc_left += g;
+            }
+        }
 
         for (idx, hit) in self.layout.hit_rects.iter().enumerate() {
-            let (scale, cross_inward, swing_main) =
-                self.effects
-                    .transform_for(idx, now, base_sz, self.settings.hover_effect);
-            let draw_sz = ((base_sz as f32) * scale).round().max(16.0) as i32;
-            let grow = draw_sz - base_sz;
+            let ((scale, cross_inward, swing_main), draw_sz) = transforms[idx];
+            let grow = grows[idx];
+            let spread = spread_offsets[idx];
 
             let mut rel_x = hit.left - self.layout.visual_rect.left;
             let mut rel_y = hit.top - self.layout.visual_rect.top;
@@ -528,29 +652,35 @@ impl DockApp {
             // Anchor icons along the monitor edge and grow/bounce INWARD toward screen center.
             match self.layout.edge {
                 DockEdge::Bottom => {
-                    rel_x = rel_x - grow / 2 + swing_main;
+                    rel_x = rel_x - grow / 2 + spread + swing_main;
                     rel_y = rel_y - grow - cross_inward;
                 }
                 DockEdge::Top => {
-                    rel_x = rel_x - grow / 2 + swing_main;
+                    rel_x = rel_x - grow / 2 + spread + swing_main;
                     rel_y += cross_inward;
                 }
                 DockEdge::Left => {
                     rel_x += cross_inward;
-                    rel_y = rel_y - grow / 2 + swing_main;
+                    rel_y = rel_y - grow / 2 + spread + swing_main;
                 }
                 DockEdge::Right => {
                     rel_x = rel_x - grow - cross_inward;
-                    rel_y = rel_y - grow / 2 + swing_main;
+                    rel_y = rel_y - grow / 2 + spread + swing_main;
                 }
             }
 
             // Blit shadow behind the icon (pre-rendered, zero per-frame blur).
-            canvas.blit_over(
-                &self.shadow_cache,
-                hit.left - self.layout.visual_rect.left - pad,
-                hit.top - self.layout.visual_rect.top - pad,
-            );
+            let shadow_x = if self.layout.edge.is_horizontal() {
+                hit.left - self.layout.visual_rect.left + spread - pad
+            } else {
+                hit.left - self.layout.visual_rect.left - pad
+            };
+            let shadow_y = if self.layout.edge.is_horizontal() {
+                hit.top - self.layout.visual_rect.top - pad
+            } else {
+                hit.top - self.layout.visual_rect.top + spread - pad
+            };
+            canvas.blit_over(&self.shadow_cache, shadow_x, shadow_y);
 
             if (scale - 1.0).abs() < 0.01 {
                 if let Some(rest) = self.icons_rest.get(idx) {
@@ -563,7 +693,15 @@ impl DockApp {
 
             // High-contrast running indicator dot (white core + dark outline for any background).
             if self.pin_running.get(idx).copied().unwrap_or(false) {
-                self.draw_running_dot(&mut canvas, hit);
+                let mut dot_hit = *hit;
+                if self.layout.edge.is_horizontal() {
+                    dot_hit.left += spread;
+                    dot_hit.right += spread;
+                } else {
+                    dot_hit.top += spread;
+                    dot_hit.bottom += spread;
+                }
+                self.draw_running_dot(&mut canvas, &dot_hit);
             }
         }
 
@@ -586,63 +724,39 @@ impl DockApp {
         }
 
         let hdc_screen = unsafe { windows::Win32::Graphics::Gdi::GetDC(None) };
-        let hdc_mem = unsafe { CreateCompatibleDC(Some(hdc_screen)) };
+        if self.surface.ensure(hdc_screen, w, h) {
+            unsafe { canvas.copy_to_dib(self.surface.bits) };
+            let pt_dst = POINT {
+                x: self.layout.visual_rect.left,
+                y: self.layout.visual_rect.top,
+            };
+            let size = SIZE {
+                cx: w as i32,
+                cy: h as i32,
+            };
+            let pt_src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
 
-        let bi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w as i32,
-                biHeight: -(h as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let mut bits: *mut core::ffi::c_void = null_mut();
-        if let Ok(dib) =
-            unsafe { CreateDIBSection(Some(hdc_mem), &bi, DIB_RGB_COLORS, &mut bits, None, 0) }
-        {
-            if !bits.is_null() {
-                unsafe { canvas.copy_to_dib(bits) };
-                let old = unsafe { SelectObject(hdc_mem, HGDIOBJ(dib.0)) };
-                let pt_dst = POINT {
-                    x: self.layout.visual_rect.left,
-                    y: self.layout.visual_rect.top,
-                };
-                let size = SIZE {
-                    cx: w as i32,
-                    cy: h as i32,
-                };
-                let pt_src = POINT { x: 0, y: 0 };
-                let blend = BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: 255,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                };
-
-                let _ = unsafe {
-                    UpdateLayeredWindow(
-                        self.visual_hwnd,
-                        Some(hdc_screen),
-                        Some(&pt_dst),
-                        Some(&size),
-                        Some(hdc_mem),
-                        Some(&pt_src),
-                        COLORREF(0),
-                        Some(&blend),
-                        ULW_ALPHA,
-                    )
-                };
-                let _ = unsafe { SelectObject(hdc_mem, old) };
-            }
-            let _ = unsafe { DeleteObject(HGDIOBJ(dib.0)) };
+            let _ = unsafe {
+                UpdateLayeredWindow(
+                    self.visual_hwnd,
+                    Some(hdc_screen),
+                    Some(&pt_dst),
+                    Some(&size),
+                    Some(self.surface.hdc_mem),
+                    Some(&pt_src),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                )
+            };
         }
 
-        let _ = unsafe { DeleteDC(hdc_mem) };
         let _ = unsafe { windows::Win32::Graphics::Gdi::ReleaseDC(None, hdc_screen) };
 
         if self.bench_startup && !self.bench_logged {
@@ -863,6 +977,10 @@ impl DockApp {
         // Freeze magnification during incoming OLE drags so targets don't move.
         if self.gap_drop_visible {
             return;
+        }
+        if idx.is_some() && self.hover_leave_timer_active {
+            let _ = unsafe { KillTimer(Some(self.visual_hwnd), TIMER_HOVER_LEAVE) };
+            self.hover_leave_timer_active = false;
         }
         if self.effects.hovered == idx {
             return;
@@ -1142,6 +1260,8 @@ impl DockApp {
                     gap_dip,
                     max_zoom,
                 } => {
+                    let old_peak =
+                        ((self.layout.icon_px as f32) * self.settings.max_zoom).ceil() as i32;
                     self.settings.edge = edge;
                     self.settings.hover_effect = hover_effect;
                     self.settings.click_effect = click_effect;
@@ -1152,9 +1272,14 @@ impl DockApp {
                     self.settings.gap_dip = gap_dip;
                     self.settings.max_zoom = max_zoom;
                     self.persist_settings();
-                    self.relayout(true);
-                    self.reload_icons();
-                    self.render_visual();
+                    let need_hit_rebuild = self.hit_windows.len() != self.settings.pins.len();
+                    self.relayout(need_hit_rebuild);
+                    let new_peak =
+                        ((self.layout.icon_px as f32) * self.settings.max_zoom).ceil() as i32;
+                    if new_peak > old_peak {
+                        self.reload_icons();
+                        self.render_visual();
+                    }
                     self.sync_settings_ui();
                 }
                 SettingsCommand::Closed => {
@@ -1406,6 +1531,11 @@ impl DockApp {
     pub fn cleanup(&mut self) {
         self.cancel_dwell_timer();
         self.cancel_tooltip();
+        if self.hover_leave_timer_active {
+            let _ = unsafe { KillTimer(Some(self.visual_hwnd), TIMER_HOVER_LEAVE) };
+            self.hover_leave_timer_active = false;
+        }
+        self.surface.destroy();
         if self.win_coalesce_active {
             let _ = unsafe { KillTimer(Some(self.visual_hwnd), TIMER_WIN_COALESCE) };
             self.win_coalesce_active = false;
@@ -1602,8 +1732,26 @@ unsafe extern "system" fn visual_wnd_proc(
                 }
                 return LRESULT(0);
             }
+            WM_TIMER if wparam.0 == TIMER_HOVER_LEAVE => {
+                let _ = unsafe { KillTimer(Some(app.visual_hwnd), TIMER_HOVER_LEAVE) };
+                app.hover_leave_timer_active = false;
+                let mut pt = POINT::default();
+                if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                    let on_any_hit = app
+                        .layout
+                        .hit_rects
+                        .iter()
+                        .position(|r| r.contains(pt.x, pt.y));
+                    if let Some(i) = on_any_hit {
+                        app.set_hover(Some(i));
+                        return LRESULT(0);
+                    }
+                }
+                app.set_hover(None);
+                return LRESULT(0);
+            }
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED => {
-                app.relayout(true);
+                app.relayout(false);
                 return LRESULT(0);
             }
             WM_DESTROY => {
@@ -1677,8 +1825,16 @@ unsafe extern "system" fn hit_wnd_proc(
                 return LRESULT(0);
             }
             WM_MOUSELEAVE => {
-                if app.effects.hovered == Some(idx) {
-                    app.set_hover(None);
+                if app.effects.hovered == Some(idx) && !app.hover_leave_timer_active {
+                    let id = unsafe {
+                        SetTimer(
+                            Some(app.visual_hwnd),
+                            TIMER_HOVER_LEAVE,
+                            HOVER_LEAVE_GRACE_MS,
+                            None,
+                        )
+                    };
+                    app.hover_leave_timer_active = id != 0;
                 }
                 return LRESULT(0);
             }
