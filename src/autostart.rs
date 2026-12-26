@@ -69,7 +69,7 @@ pub fn build_task_xml(exe_path: &str, user_id: &str) -> String {
     <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n\
     <WakeToRun>false</WakeToRun>\r\n\
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
-    <Priority>7</Priority>\r\n\
+    <Priority>5</Priority>\r\n\
   </Settings>\r\n\
   <Actions Context=\"Author\">\r\n\
     <Exec>\r\n\
@@ -169,6 +169,7 @@ mod tests {
         assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
         assert!(xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
         assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<Priority>5</Priority>"));
         assert!(xml.contains("<Delay>PT0S</Delay>"));
         assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"));
         assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
