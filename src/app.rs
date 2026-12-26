@@ -304,7 +304,14 @@ impl DockApp {
         if settings.hotkey_enabled
             && let Err(msg) = hotkey.register(settings.hotkey_mods, settings.hotkey_vk)
         {
-            eprintln!("{msg}");
+            unsafe {
+                let _ = MessageBoxW(
+                    Some(visual_hwnd),
+                    PCWSTR(to_wide(&msg).as_ptr()),
+                    PCWSTR(to_wide("Personal Dock — Hotkey Conflict").as_ptr()),
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
         }
         let tracked_windows = windows_track::enumerate_user_windows();
         let pin_running: Vec<bool> = settings
