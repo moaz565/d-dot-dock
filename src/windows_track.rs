@@ -348,15 +348,20 @@ pub fn is_rect_fullscreen(win_rect: RectPx, monitor_rect: RectPx) -> bool {
         && win_rect.bottom >= monitor_rect.bottom
 }
 
-/// Shell UI / desktop / Alt+Tab / Task View classes that must never trigger fullscreen suppression.
+/// Desktop and taskbar classes: NEVER fullscreen (returning `Some(false)` restores the dock
+/// immediately after 3-finger swipe down / Win+D / minimizing or closing a fullscreen app).
+pub fn is_desktop_or_taskbar_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    )
+}
+
+/// Transient shell overlays (Alt+Tab, Task View, Start Menu): preserve prior fullscreen state.
 pub fn is_shell_overlay_class(class: &str) -> bool {
     matches!(
         class,
-        "Progman"
-            | "WorkerW"
-            | "Shell_TrayWnd"
-            | "Shell_SecondaryTrayWnd"
-            | "XamlExplorerHostIslandWindow"
+        "XamlExplorerHostIslandWindow"
             | "MultitaskingViewFrame"
             | "ForegroundStaging"
             | "Windows.UI.Core.CoreWindow"
@@ -366,15 +371,17 @@ pub fn is_shell_overlay_class(class: &str) -> bool {
 
 /// Detects fullscreen foreground apps (including borderless games/video) using BOTH
 /// `SHQueryUserNotificationState` and monitor-bounds comparison (never confusing maximized).
-/// Returns `None` when the foreground window is a transient shell overlay (Alt+Tab, Task View,
-/// Start Menu) so the caller preserves the prior fullscreen state instead of popping up over
-/// a fullscreen app or hiding over the desktop.
+/// - Returns `Some(false)` on desktop/taskbar so 3-finger swipe / Win+D restores the dock.
+/// - Returns `None` on transient shell overlays (Alt+Tab / Task View) to preserve prior state.
 pub fn is_foreground_fullscreen() -> Option<bool> {
     let fg = unsafe { GetForegroundWindow() };
     if fg.0.is_null() {
         return Some(false);
     }
     let cls = get_class_name(fg);
+    if is_desktop_or_taskbar_class(&cls) {
+        return Some(false);
+    }
     if is_shell_overlay_class(&cls) {
         return None;
     }
@@ -509,7 +516,11 @@ mod tests {
     fn shell_overlays_excluded_from_fullscreen() {
         assert!(is_shell_overlay_class("XamlExplorerHostIslandWindow"));
         assert!(is_shell_overlay_class("MultitaskingViewFrame"));
-        assert!(is_shell_overlay_class("Shell_TrayWnd"));
+        assert!(!is_shell_overlay_class("Shell_TrayWnd"));
+        assert!(is_desktop_or_taskbar_class("Shell_TrayWnd"));
+        assert!(is_desktop_or_taskbar_class("Progman"));
+        assert!(is_desktop_or_taskbar_class("WorkerW"));
+        assert!(!is_desktop_or_taskbar_class("Notepad"));
         assert!(!is_shell_overlay_class("Notepad"));
     }
 
