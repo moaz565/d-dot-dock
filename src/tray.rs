@@ -1,3 +1,4 @@
+use crate::model::{DockEdge, PinItem};
 use std::ffi::OsStr;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
@@ -7,7 +8,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HICON, IDI_APPLICATION, LoadIconW,
-    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SetForegroundWindow,
+    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SetForegroundWindow,
     TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TrackPopupMenu,
 };
 use windows::core::PCWSTR;
@@ -20,6 +21,10 @@ pub const CMD_SHOW_HIDE: usize = 1002;
 pub const CMD_LOCK_ITEMS: usize = 1003;
 pub const CMD_AUTO_HIDE_TOGGLE: usize = 1004;
 pub const CMD_COMPARE_SINGLE_LAYER: usize = 1005;
+pub const CMD_EDGE_BOTTOM: usize = 1010;
+pub const CMD_EDGE_TOP: usize = 1011;
+pub const CMD_EDGE_LEFT: usize = 1012;
+pub const CMD_EDGE_RIGHT: usize = 1013;
 pub const CMD_EXIT: usize = 1099;
 
 // Pin context menu commands
@@ -28,6 +33,8 @@ pub const PIN_CMD_LAUNCH_AGAIN: usize = 3002;
 pub const PIN_CMD_EDIT: usize = 3003;
 pub const PIN_CMD_REMOVE: usize = 3004;
 pub const PIN_CMD_UNDO: usize = 3005;
+
+pub const OVERFLOW_CMD_BASE: usize = 4000;
 
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s)
@@ -82,16 +89,38 @@ impl TrayIcon {
         is_visible: bool,
         locked: bool,
         auto_hide_enabled: bool,
+        current_edge: DockEdge,
         single_layer_compare: bool,
     ) -> usize {
         let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
             return 0;
         };
+        let Ok(edge_menu) = (unsafe { CreatePopupMenu() }) else {
+            let _ = unsafe { DestroyMenu(hmenu) };
+            return 0;
+        };
+
+        for (edge, id) in [
+            (DockEdge::Bottom, CMD_EDGE_BOTTOM),
+            (DockEdge::Top, CMD_EDGE_TOP),
+            (DockEdge::Left, CMD_EDGE_LEFT),
+            (DockEdge::Right, CMD_EDGE_RIGHT),
+        ] {
+            let f = if current_edge == edge {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING | MF_UNCHECKED
+            };
+            unsafe {
+                let _ = AppendMenuW(edge_menu, f, id, PCWSTR(to_wide(edge.label()).as_ptr()));
+            }
+        }
 
         let settings_label = to_wide("Settings");
         let add_label = to_wide("Add item...");
         let show_label = to_wide(if is_visible { "Hide" } else { "Show" });
         let lock_label = to_wide("Lock items");
+        let edge_label = to_wide("Position");
         let auto_label = to_wide("Auto-hide (Raw Input reveal)");
         let compare_label = to_wide("Single-layer click-through test");
         let exit_label = to_wide("Exit");
@@ -120,6 +149,12 @@ impl TrayIcon {
                 lock_flag,
                 CMD_LOCK_ITEMS,
                 PCWSTR(lock_label.as_ptr()),
+            );
+            let _ = AppendMenuW(
+                hmenu,
+                MF_POPUP,
+                edge_menu.0 as usize,
+                PCWSTR(edge_label.as_ptr()),
             );
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
             let auto_flag = if auto_hide_enabled {
@@ -219,6 +254,43 @@ impl TrayIcon {
         };
         let _ = unsafe { DestroyMenu(hmenu) };
         cmd.0 as usize
+    }
+
+    pub fn show_overflow_menu(&self, pins: &[PinItem], start_idx: usize) -> Option<usize> {
+        let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
+            return None;
+        };
+        for (i, pin) in pins.iter().enumerate().skip(start_idx) {
+            let label = to_wide(&pin.label);
+            unsafe {
+                let _ = AppendMenuW(
+                    hmenu,
+                    MF_STRING,
+                    OVERFLOW_CMD_BASE + i,
+                    PCWSTR(label.as_ptr()),
+                );
+            }
+        }
+        let mut pt = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut pt) };
+        let _ = unsafe { SetForegroundWindow(self.hwnd) };
+        let cmd = unsafe {
+            TrackPopupMenu(
+                hmenu,
+                TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
+                pt.x,
+                pt.y,
+                Some(0),
+                self.hwnd,
+                None,
+            )
+        };
+        let _ = unsafe { DestroyMenu(hmenu) };
+        if cmd.0 as usize >= OVERFLOW_CMD_BASE {
+            Some(cmd.0 as usize - OVERFLOW_CMD_BASE)
+        } else {
+            None
+        }
     }
 }
 

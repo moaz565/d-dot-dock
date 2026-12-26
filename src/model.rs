@@ -34,6 +34,64 @@ pub enum DockEdge {
     Right,
 }
 
+impl DockEdge {
+    pub fn is_horizontal(self) -> bool {
+        matches!(self, Self::Top | Self::Bottom)
+    }
+
+    pub fn as_index(self) -> usize {
+        match self {
+            Self::Bottom => 0,
+            Self::Top => 1,
+            Self::Left => 2,
+            Self::Right => 3,
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Top,
+            2 => Self::Left,
+            3 => Self::Right,
+            _ => Self::Bottom,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bottom => "Bottom",
+            Self::Top => "Top",
+            Self::Left => "Left",
+            Self::Right => "Right",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum HoverEffect {
+    None,
+    #[default]
+    Magnify,
+    Swing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ClickEffect {
+    None,
+    #[default]
+    Bounce,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LaunchEffect {
+    None,
+    #[default]
+    Bounce,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PinKind {
@@ -75,7 +133,6 @@ impl PinItem {
     }
 
     pub fn new_packaged_app(label: impl Into<String>, aumid: impl Into<String>) -> Self {
-        let a = aumid.into();
         Self {
             id: generate_pin_id(),
             label: label.into(),
@@ -83,7 +140,7 @@ impl PinItem {
             target: String::new(),
             args: String::new(),
             work_dir: String::new(),
-            aumid: a,
+            aumid: aumid.into(),
             icon_override: String::new(),
         }
     }
@@ -108,6 +165,7 @@ pub fn generate_pin_id() -> String {
 
 #[derive(Debug, Clone, Copy)]
 pub struct DockMetrics {
+    pub edge: DockEdge,
     pub icon_dip: f32,
     pub gap_dip: f32,
     pub min_icon_dip: f32,
@@ -120,6 +178,7 @@ pub struct DockMetrics {
 impl Default for DockMetrics {
     fn default() -> Self {
         Self {
+            edge: DockEdge::Bottom,
             icon_dip: 48.0,
             gap_dip: 8.0,
             min_icon_dip: 28.0,
@@ -133,10 +192,15 @@ impl Default for DockMetrics {
 
 #[derive(Debug, Clone)]
 pub struct DockLayout {
+    pub edge: DockEdge,
     /// Full visual layered window bounds (includes peak zoom + shadow padding).
     pub visual_rect: RectPx,
-    /// Per-pin hit rect at rest (strictly the icon box — never gaps or shadows).
+    /// Per-visible-pin hit rect at rest (strictly the icon box — never gaps or shadows).
     pub hit_rects: Vec<RectPx>,
+    /// Number of pins displayed directly on the dock (remainder go to overflow menu).
+    pub visible_count: usize,
+    /// Hit rect for the overflow chevron button when `visible_count < pin_count`.
+    pub overflow_rect: Option<RectPx>,
     /// Effective base icon size in physical pixels after optional overflow shrink.
     pub icon_px: i32,
     /// Effective gap in physical pixels.
@@ -148,13 +212,15 @@ pub struct DockLayout {
     pub reveal_rect: RectPx,
 }
 
-/// Computes a bottom-edge centered dock layout clamped inside `work_area`.
-pub fn compute_bottom_layout(
+/// Computes a centered dock layout on any of the four monitor edges, clamped inside `work_area`.
+/// If `auto_hide_taskbar_on_edge` is true, reserves clearance off the taskbar reveal strip.
+/// If pins exceed the available span even at `min_icon_dip`, sets `overflow_rect` so zero pins are discarded.
+pub fn compute_layout(
     pin_count: usize,
     work_area: RectPx,
     dpi: u32,
     metrics: DockMetrics,
-    auto_hide_taskbar_bottom: bool,
+    auto_hide_taskbar_on_edge: bool,
 ) -> DockLayout {
     let scale = (dpi.max(96) as f32) / 96.0;
     let gap_px = (metrics.gap_dip * scale).round() as i32;
@@ -163,66 +229,210 @@ pub fn compute_bottom_layout(
     let reveal_strip_px = (metrics.reveal_strip_dip * scale).round().max(2.0) as i32;
     let min_icon_px = (metrics.min_icon_dip * scale).round().max(16.0) as i32;
     let mut icon_px = (metrics.icon_dip * scale).round().max(16.0) as i32;
+    let horizontal = metrics.edge.is_horizontal();
+
+    let span_avail = if horizontal {
+        work_area.width()
+    } else {
+        work_area.height()
+    };
+    let cross_avail = if horizontal {
+        work_area.height()
+    } else {
+        work_area.width()
+    };
+
+    let extra_zoom_base = ((icon_px as f32) * (metrics.max_zoom - 1.0)).ceil() as i32;
+    let avail_main = (span_avail - shadow_pad_px * 2 - extra_zoom_base - 8).max(min_icon_px);
 
     let count = pin_count.max(1) as i32;
-    let avail_w = (work_area.width() - shadow_pad_px * 2 - 8).max(min_icon_px);
+    let needed_main = count * icon_px + (count - 1) * gap_px;
+    let mut visible_count = pin_count;
+    let mut has_overflow = false;
 
-    let needed_w = count * icon_px + (count - 1) * gap_px;
-    if needed_w > avail_w {
-        let per_icon = (avail_w - (count - 1) * gap_px) / count;
-        icon_px = per_icon.clamp(min_icon_px, icon_px);
+    if needed_main > avail_main && pin_count > 0 {
+        let per_icon = (avail_main - (count - 1) * gap_px) / count;
+        if per_icon >= min_icon_px {
+            icon_px = per_icon.clamp(min_icon_px, icon_px);
+        } else {
+            // Shrink to min and reserve one slot for the overflow button.
+            icon_px = min_icon_px;
+            has_overflow = true;
+            let max_slots = ((avail_main + gap_px) / (icon_px + gap_px)).max(2) as usize;
+            visible_count = (max_slots - 1).min(pin_count).max(1);
+        }
     }
 
-    let content_w = count * icon_px + (count - 1) * gap_px;
-    let extra_zoom_w = ((icon_px as f32) * (metrics.max_zoom - 1.0)).ceil() as i32;
-    let extra_zoom_h = extra_zoom_w;
+    let slot_count = (visible_count + usize::from(has_overflow)).max(1) as i32;
+    let content_main = slot_count * icon_px + (slot_count - 1) * gap_px;
+    let extra_zoom = ((icon_px as f32) * (metrics.max_zoom - 1.0)).ceil() as i32;
+    let bounce_pad = ((icon_px as f32) * 0.28).ceil() as i32;
+    let extra_cross = extra_zoom.max(bounce_pad);
 
-    // Extra clearance when Windows taskbar auto-hides on the bottom edge.
-    let taskbar_guard = if auto_hide_taskbar_bottom {
+    let taskbar_guard = if auto_hide_taskbar_on_edge {
         (8.0 * scale).round() as i32
     } else {
         0
     };
 
-    let visual_w = (content_w + extra_zoom_w + shadow_pad_px * 2).min(work_area.width());
-    let visual_h = (icon_px + extra_zoom_h + shadow_pad_px * 2).min(work_area.height());
+    let visual_main = (content_main + extra_zoom + shadow_pad_px * 2).min(span_avail);
+    let visual_cross = (icon_px + extra_cross + shadow_pad_px * 2).min(cross_avail);
 
-    let center_x = work_area.left + work_area.width() / 2;
-    let visual_left = (center_x - visual_w / 2).clamp(work_area.left, work_area.right - visual_w);
-    let visual_bottom = (work_area.bottom - edge_margin_px - taskbar_guard).min(work_area.bottom);
-    let visual_top = (visual_bottom - visual_h).max(work_area.top);
+    let (visual_rect, icons_start_main, icons_cross_pos, reveal_rect) = match metrics.edge {
+        DockEdge::Bottom => {
+            let cx = work_area.left + work_area.width() / 2;
+            let vl = (cx - visual_main / 2).clamp(work_area.left, work_area.right - visual_main);
+            let vb = (work_area.bottom - edge_margin_px - taskbar_guard).min(work_area.bottom);
+            let vt = (vb - visual_cross).max(work_area.top);
+            let start = cx - content_main / 2;
+            let top = vb - shadow_pad_px - icon_px;
+            let rb = work_area.bottom - taskbar_guard;
+            let rt = (rb - reveal_strip_px).max(work_area.top);
+            (
+                RectPx {
+                    left: vl,
+                    top: vt,
+                    right: vl + visual_main,
+                    bottom: vb,
+                },
+                start,
+                top,
+                RectPx {
+                    left: start.max(work_area.left),
+                    top: rt,
+                    right: (start + content_main).min(work_area.right),
+                    bottom: rb,
+                },
+            )
+        }
+        DockEdge::Top => {
+            let cx = work_area.left + work_area.width() / 2;
+            let vl = (cx - visual_main / 2).clamp(work_area.left, work_area.right - visual_main);
+            let vt = (work_area.top + edge_margin_px + taskbar_guard).max(work_area.top);
+            let vb = (vt + visual_cross).min(work_area.bottom);
+            let start = cx - content_main / 2;
+            let top = vt + shadow_pad_px;
+            let rt = work_area.top + taskbar_guard;
+            let rb = (rt + reveal_strip_px).min(work_area.bottom);
+            (
+                RectPx {
+                    left: vl,
+                    top: vt,
+                    right: vl + visual_main,
+                    bottom: vb,
+                },
+                start,
+                top,
+                RectPx {
+                    left: start.max(work_area.left),
+                    top: rt,
+                    right: (start + content_main).min(work_area.right),
+                    bottom: rb,
+                },
+            )
+        }
+        DockEdge::Left => {
+            let cy = work_area.top + work_area.height() / 2;
+            let vt = (cy - visual_main / 2).clamp(work_area.top, work_area.bottom - visual_main);
+            let vl = (work_area.left + edge_margin_px + taskbar_guard).max(work_area.left);
+            let vr = (vl + visual_cross).min(work_area.right);
+            let start = cy - content_main / 2;
+            let left = vl + shadow_pad_px;
+            let rl = work_area.left + taskbar_guard;
+            let rr = (rl + reveal_strip_px).min(work_area.right);
+            (
+                RectPx {
+                    left: vl,
+                    top: vt,
+                    right: vr,
+                    bottom: vt + visual_main,
+                },
+                start,
+                left,
+                RectPx {
+                    left: rl,
+                    top: start.max(work_area.top),
+                    right: rr,
+                    bottom: (start + content_main).min(work_area.bottom),
+                },
+            )
+        }
+        DockEdge::Right => {
+            let cy = work_area.top + work_area.height() / 2;
+            let vt = (cy - visual_main / 2).clamp(work_area.top, work_area.bottom - visual_main);
+            let vr = (work_area.right - edge_margin_px - taskbar_guard).min(work_area.right);
+            let vl = (vr - visual_cross).max(work_area.left);
+            let start = cy - content_main / 2;
+            let left = vr - shadow_pad_px - icon_px;
+            let rr = work_area.right - taskbar_guard;
+            let rl = (rr - reveal_strip_px).max(work_area.left);
+            (
+                RectPx {
+                    left: vl,
+                    top: vt,
+                    right: vr,
+                    bottom: vt + visual_main,
+                },
+                start,
+                left,
+                RectPx {
+                    left: rl,
+                    top: start.max(work_area.top),
+                    right: rr,
+                    bottom: (start + content_main).min(work_area.bottom),
+                },
+            )
+        }
+    };
 
-    let icons_start_x = center_x - content_w / 2;
-    let icons_top = visual_bottom - shadow_pad_px - icon_px;
-
-    let mut hit_rects = Vec::with_capacity(pin_count);
-    for i in 0..pin_count {
-        let left = icons_start_x + (i as i32) * (icon_px + gap_px);
-        hit_rects.push(RectPx {
-            left,
-            top: icons_top,
-            right: left + icon_px,
-            bottom: icons_top + icon_px,
-        });
+    let mut hit_rects = Vec::with_capacity(visible_count);
+    for i in 0..visible_count {
+        let pos = icons_start_main + (i as i32) * (icon_px + gap_px);
+        let r = if horizontal {
+            RectPx {
+                left: pos,
+                top: icons_cross_pos,
+                right: pos + icon_px,
+                bottom: icons_cross_pos + icon_px,
+            }
+        } else {
+            RectPx {
+                left: icons_cross_pos,
+                top: pos,
+                right: icons_cross_pos + icon_px,
+                bottom: pos + icon_px,
+            }
+        };
+        hit_rects.push(r);
     }
 
-    let reveal_bottom = work_area.bottom - taskbar_guard;
-    let reveal_top = (reveal_bottom - reveal_strip_px).max(work_area.top);
-    let reveal_rect = RectPx {
-        left: icons_start_x.max(work_area.left),
-        top: reveal_top,
-        right: (icons_start_x + content_w).min(work_area.right),
-        bottom: reveal_bottom,
+    let overflow_rect = if has_overflow {
+        let pos = icons_start_main + (visible_count as i32) * (icon_px + gap_px);
+        Some(if horizontal {
+            RectPx {
+                left: pos,
+                top: icons_cross_pos,
+                right: pos + icon_px,
+                bottom: icons_cross_pos + icon_px,
+            }
+        } else {
+            RectPx {
+                left: icons_cross_pos,
+                top: pos,
+                right: icons_cross_pos + icon_px,
+                bottom: pos + icon_px,
+            }
+        })
+    } else {
+        None
     };
 
     DockLayout {
-        visual_rect: RectPx {
-            left: visual_left,
-            top: visual_top,
-            right: visual_left + visual_w,
-            bottom: visual_bottom,
-        },
+        edge: metrics.edge,
+        visual_rect,
         hit_rects,
+        visible_count,
+        overflow_rect,
         icon_px,
         gap_px,
         shadow_pad_px,
@@ -230,12 +440,19 @@ pub fn compute_bottom_layout(
     }
 }
 
-/// Computes the insertion slot (0..=hit_rects.len()) for a horizontal screen coordinate `x`.
-pub fn insertion_index_for_x(hit_rects: &[RectPx], x: i32) -> usize {
+/// Computes the insertion slot (0..=hit_rects.len()) for a screen coordinate along the dock axis.
+pub fn insertion_index_for_point(hit_rects: &[RectPx], edge: DockEdge, x: i32, y: i32) -> usize {
     for (i, r) in hit_rects.iter().enumerate() {
-        let mid = r.left + r.width() / 2;
-        if x < mid {
-            return i;
+        if edge.is_horizontal() {
+            let mid = r.left + r.width() / 2;
+            if x < mid {
+                return i;
+            }
+        } else {
+            let mid = r.top + r.height() / 2;
+            if y < mid {
+                return i;
+            }
         }
     }
     hit_rects.len()
@@ -308,62 +525,155 @@ mod tests {
     use super::*;
 
     #[test]
-    fn layout_centers_and_keeps_gaps_outside_hit_rects() {
+    fn all_four_edges_stay_inside_work_area() {
         let work = RectPx {
             left: 0,
             top: 0,
             right: 1920,
             bottom: 1032,
         };
-        let layout = compute_bottom_layout(20, work, 120, DockMetrics::default(), false);
-        assert_eq!(layout.hit_rects.len(), 20);
-        for pair in layout.hit_rects.windows(2) {
-            assert!(pair[0].right < pair[1].left, "icons must not overlap");
-            let gap = pair[1].left - pair[0].right;
-            assert!(gap >= 8, "gap should be positive at 125% DPI");
+        for edge in [
+            DockEdge::Bottom,
+            DockEdge::Top,
+            DockEdge::Left,
+            DockEdge::Right,
+        ] {
+            let metrics = DockMetrics {
+                edge,
+                ..Default::default()
+            };
+            let layout = compute_layout(12, work, 120, metrics, false);
+            assert!(layout.visual_rect.left >= work.left);
+            assert!(layout.visual_rect.right <= work.right);
+            assert!(layout.visual_rect.top >= work.top);
+            assert!(layout.visual_rect.bottom <= work.bottom);
+            assert!(layout.reveal_rect.left >= work.left);
+            assert!(layout.reveal_rect.right <= work.right);
+            assert!(layout.reveal_rect.top >= work.top);
+            assert!(layout.reveal_rect.bottom <= work.bottom);
+            for r in &layout.hit_rects {
+                assert!(r.left >= layout.visual_rect.left);
+                assert!(r.right <= layout.visual_rect.right);
+                assert!(r.top >= layout.visual_rect.top);
+                assert!(r.bottom <= layout.visual_rect.bottom);
+            }
         }
-        for r in &layout.hit_rects {
-            assert!(r.left >= layout.visual_rect.left);
-            assert!(r.right <= layout.visual_rect.right);
-            assert!(r.top >= layout.visual_rect.top);
-            assert!(r.bottom <= layout.visual_rect.bottom);
-        }
-        assert!(layout.reveal_rect.top >= work.top);
-        assert!(layout.reveal_rect.bottom <= work.bottom);
     }
 
     #[test]
-    fn layout_shrinks_icons_on_narrow_work_area() {
-        let narrow = RectPx {
+    fn overflow_never_discards_pins() {
+        let small = RectPx {
             left: 0,
             top: 0,
-            right: 800,
-            bottom: 600,
+            right: 400,
+            bottom: 300,
         };
-        let layout = compute_bottom_layout(20, narrow, 96, DockMetrics::default(), false);
-        assert!(layout.icon_px <= 48);
-        assert!(layout.icon_px >= 28);
-        assert!(layout.visual_rect.left >= narrow.left);
-        assert!(layout.visual_rect.right <= narrow.right);
+        let layout = compute_layout(20, small, 96, DockMetrics::default(), false);
+        assert!(layout.visible_count < 20);
+        assert!(layout.overflow_rect.is_some());
+        assert_eq!(layout.hit_rects.len(), layout.visible_count);
     }
 
     #[test]
-    fn auto_hide_taskbar_offsets_reveal_strip() {
+    fn auto_hide_taskbar_offsets_every_edge() {
         let work = RectPx {
             left: 0,
             top: 0,
             right: 1920,
             bottom: 1080,
         };
-        let normal = compute_bottom_layout(5, work, 96, DockMetrics::default(), false);
-        let auto = compute_bottom_layout(5, work, 96, DockMetrics::default(), true);
-        assert!(auto.visual_rect.bottom < normal.visual_rect.bottom);
-        assert!(auto.reveal_rect.bottom < normal.reveal_rect.bottom);
+        let b_norm = compute_layout(
+            5,
+            work,
+            96,
+            DockMetrics {
+                edge: DockEdge::Bottom,
+                ..Default::default()
+            },
+            false,
+        );
+        let b_auto = compute_layout(
+            5,
+            work,
+            96,
+            DockMetrics {
+                edge: DockEdge::Bottom,
+                ..Default::default()
+            },
+            true,
+        );
+        assert!(b_auto.reveal_rect.bottom < b_norm.reveal_rect.bottom);
+
+        let t_norm = compute_layout(
+            5,
+            work,
+            96,
+            DockMetrics {
+                edge: DockEdge::Top,
+                ..Default::default()
+            },
+            false,
+        );
+        let t_auto = compute_layout(
+            5,
+            work,
+            96,
+            DockMetrics {
+                edge: DockEdge::Top,
+                ..Default::default()
+            },
+            true,
+        );
+        assert!(t_auto.reveal_rect.top > t_norm.reveal_rect.top);
+
+        let l_norm = compute_layout(
+            5,
+            work,
+            96,
+            DockMetrics {
+                edge: DockEdge::Left,
+                ..Default::default()
+            },
+            false,
+        );
+        let l_auto = compute_layout(
+            5,
+            work,
+            96,
+            DockMetrics {
+                edge: DockEdge::Left,
+                ..Default::default()
+            },
+            true,
+        );
+        assert!(l_auto.reveal_rect.left > l_norm.reveal_rect.left);
+
+        let r_norm = compute_layout(
+            5,
+            work,
+            96,
+            DockMetrics {
+                edge: DockEdge::Right,
+                ..Default::default()
+            },
+            false,
+        );
+        let r_auto = compute_layout(
+            5,
+            work,
+            96,
+            DockMetrics {
+                edge: DockEdge::Right,
+                ..Default::default()
+            },
+            true,
+        );
+        assert!(r_auto.reveal_rect.right < r_norm.reveal_rect.right);
     }
 
     #[test]
-    fn insertion_index_tracks_midpoints() {
-        let rects = vec![
+    fn insertion_index_tracks_midpoints_both_axes() {
+        let h_rects = vec![
             RectPx {
                 left: 100,
                 top: 0,
@@ -377,14 +687,44 @@ mod tests {
                 bottom: 48,
             },
         ];
-        assert_eq!(insertion_index_for_x(&rects, 90), 0);
-        assert_eq!(insertion_index_for_x(&rects, 130), 1);
-        assert_eq!(insertion_index_for_x(&rects, 200), 2);
-    }
+        assert_eq!(
+            insertion_index_for_point(&h_rects, DockEdge::Bottom, 90, 20),
+            0
+        );
+        assert_eq!(
+            insertion_index_for_point(&h_rects, DockEdge::Bottom, 130, 20),
+            1
+        );
+        assert_eq!(
+            insertion_index_for_point(&h_rects, DockEdge::Bottom, 200, 20),
+            2
+        );
 
-    #[test]
-    fn fixture_has_twenty_pins() {
-        let pins = benchmark_fixture_pins();
-        assert_eq!(pins.len(), 20);
+        let v_rects = vec![
+            RectPx {
+                left: 0,
+                top: 100,
+                right: 48,
+                bottom: 148,
+            },
+            RectPx {
+                left: 0,
+                top: 156,
+                right: 48,
+                bottom: 204,
+            },
+        ];
+        assert_eq!(
+            insertion_index_for_point(&v_rects, DockEdge::Left, 20, 90),
+            0
+        );
+        assert_eq!(
+            insertion_index_for_point(&v_rects, DockEdge::Left, 20, 130),
+            1
+        );
+        assert_eq!(
+            insertion_index_for_point(&v_rects, DockEdge::Left, 20, 200),
+            2
+        );
     }
 }

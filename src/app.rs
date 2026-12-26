@@ -2,23 +2,28 @@ use crate::StartupFlags;
 use crate::cache;
 use crate::config::{self, Settings};
 use crate::drag_drop::{DropEvent, DropTargetKind, OleDropTarget};
+use crate::effects::EffectsState;
 use crate::model::{
-    DockLayout, DockMetrics, PinItem, benchmark_fixture_pins, compute_bottom_layout,
-    insertion_index_for_x,
+    DockEdge, DockLayout, DockMetrics, PinItem, benchmark_fixture_pins, compute_layout,
+    insertion_index_for_point,
 };
+use crate::pacer::FramePacer;
 use crate::raw_input;
 use crate::render::BgraImage;
 use crate::settings_ui::{SettingsCommand, SettingsWindow};
 use crate::shell::{self, to_wide};
+use crate::tooltip::TooltipWindow;
 use crate::tray::{
-    CMD_ADD_ITEM, CMD_AUTO_HIDE_TOGGLE, CMD_COMPARE_SINGLE_LAYER, CMD_EXIT, CMD_LOCK_ITEMS,
-    CMD_SETTINGS, CMD_SHOW_HIDE, PIN_CMD_EDIT, PIN_CMD_LAUNCH_AGAIN, PIN_CMD_OPEN, PIN_CMD_REMOVE,
-    PIN_CMD_UNDO, TrayIcon, WM_APP_TRAY,
+    CMD_ADD_ITEM, CMD_AUTO_HIDE_TOGGLE, CMD_COMPARE_SINGLE_LAYER, CMD_EDGE_BOTTOM, CMD_EDGE_LEFT,
+    CMD_EDGE_RIGHT, CMD_EDGE_TOP, CMD_EXIT, CMD_LOCK_ITEMS, CMD_SETTINGS, CMD_SHOW_HIDE,
+    PIN_CMD_EDIT, PIN_CMD_LAUNCH_AGAIN, PIN_CMD_OPEN, PIN_CMD_REMOVE, PIN_CMD_UNDO, TrayIcon,
+    WM_APP_TRAY,
 };
 use std::mem::size_of;
 use std::path::Path;
 use std::ptr::null_mut;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Instant;
 use windows::Win32::Foundation::{
     COLORREF, FILETIME, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM,
 };
@@ -30,8 +35,11 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{IDropTarget, RegisterDragDrop, RevokeDragDrop};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GWL_ID, GWLP_USERDATA,
     GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST, KillTimer, LWA_ALPHA, MB_ICONWARNING, MB_OK,
@@ -46,12 +54,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 const TIMER_REVEAL_DWELL: usize = 1;
+const TIMER_TOOLTIP_DELAY: usize = 2;
+const TOOLTIP_DELAY_MS: u32 = 420;
+
 const WM_APP_SETTINGS: u32 = 0x8000 + 20;
 const WM_APP_DROP: u32 = 0x8000 + 21;
+const WM_APP_ANIM_TICK: u32 = 0x8000 + 22;
 
 const VISUAL_CLASS: &str = "PersonalDock.Visual";
 const HIT_CLASS: &str = "PersonalDock.HitTarget";
 const GAP_DROP_CLASS: &str = "PersonalDock.GapDrop";
+const OVERFLOW_CLASS: &str = "PersonalDock.Overflow";
 
 struct HitWindow {
     hwnd: HWND,
@@ -75,14 +88,23 @@ pub struct DockApp {
     hinstance: HINSTANCE,
     visual_hwnd: HWND,
     hit_windows: Vec<HitWindow>,
+    overflow_hwnd: HWND,
     gap_drop_hwnd: HWND,
     _gap_drop_target: Option<IDropTarget>,
     gap_drop_visible: bool,
     ole_insert_idx: Option<usize>,
     tray: TrayIcon,
+    tooltip: Option<Box<TooltipWindow>>,
+    tooltip_timer_active: bool,
+    tooltip_pending_idx: Option<usize>,
+    pacer: Option<FramePacer>,
+    effects: EffectsState,
+    reduced_motion: bool,
     settings: Settings,
     read_only_future_schema: bool,
     icons_raw: Vec<BgraImage>,
+    icons_rest: Vec<BgraImage>,
+    overflow_img: BgraImage,
     shadow_cache: BgraImage,
     layout: DockLayout,
     dpi: u32,
@@ -126,10 +148,17 @@ impl DockApp {
             lpszClassName: PCWSTR(to_wide(GAP_DROP_CLASS).as_ptr()),
             ..Default::default()
         };
+        let wc_ovf = WNDCLASSW {
+            lpfnWndProc: Some(overflow_wnd_proc),
+            hInstance: hinstance,
+            lpszClassName: PCWSTR(to_wide(OVERFLOW_CLASS).as_ptr()),
+            ..Default::default()
+        };
         unsafe {
             RegisterClassW(&wc_visual);
             RegisterClassW(&wc_hit);
             RegisterClassW(&wc_gap);
+            RegisterClassW(&wc_ovf);
         }
 
         let cfg_path = config::settings_path();
@@ -143,15 +172,17 @@ impl DockApp {
         }
 
         let dpi = unsafe { GetDpiForSystem() }.max(96);
+        let reduced_motion = shell::reduced_motion_enabled();
         let metrics = DockMetrics {
+            edge: settings.edge,
             icon_dip: settings.icon_dip,
             gap_dip: settings.gap_dip,
             max_zoom: settings.max_zoom,
             ..Default::default()
         };
         let work_area = shell::primary_work_area();
-        let auto_tb = shell::is_auto_hide_taskbar_bottom();
-        let layout = compute_bottom_layout(settings.pins.len(), work_area, dpi, metrics, auto_tb);
+        let auto_tb = shell::is_auto_hide_taskbar_on_edge(settings.edge);
+        let layout = compute_layout(settings.pins.len(), work_area, dpi, metrics, auto_tb);
 
         let taskbar_created_msg =
             unsafe { RegisterWindowMessageW(PCWSTR(to_wide("TaskbarCreated").as_ptr())) };
@@ -163,6 +194,11 @@ impl DockApp {
             .enumerate()
             .map(|(i, p)| shell::load_pin_icon_cached(p, peak_px, i as u32))
             .collect();
+        let icons_rest: Vec<BgraImage> = icons_raw
+            .iter()
+            .map(|raw| raw.resize_bilinear(layout.icon_px as u32, layout.icon_px as u32))
+            .collect();
+        let overflow_img = BgraImage::overflow_icon(layout.icon_px as u32);
         let shadow_cache =
             BgraImage::soft_shadow(layout.icon_px as u32, layout.shadow_pad_px as u32);
 
@@ -186,11 +222,10 @@ impl DockApp {
         }
         .map_err(|_| ())?;
 
-        // Temporary OLE gap-drop overlay window: hidden at all times except during an active drag.
-        let ex_gap = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+        let ex_hit = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
         let gap_drop_hwnd = unsafe {
             CreateWindowExW(
-                ex_gap,
+                ex_hit,
                 PCWSTR(to_wide(GAP_DROP_CLASS).as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
@@ -205,8 +240,26 @@ impl DockApp {
             )
         }
         .map_err(|_| ())?;
+        let overflow_hwnd = unsafe {
+            CreateWindowExW(
+                ex_hit,
+                PCWSTR(to_wide(OVERFLOW_CLASS).as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                Some(hinstance),
+                None,
+            )
+        }
+        .map_err(|_| ())?;
         unsafe {
             let _ = SetLayeredWindowAttributes(gap_drop_hwnd, COLORREF(0), 1, LWA_ALPHA);
+            let _ = SetLayeredWindowAttributes(overflow_hwnd, COLORREF(0), 1, LWA_ALPHA);
         }
 
         let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -226,21 +279,33 @@ impl DockApp {
         };
 
         let tray = TrayIcon::new(visual_hwnd);
-        let auto_hide = settings.auto_hide || flags.start_hidden;
-        settings.auto_hide = auto_hide;
+        let tooltip = TooltipWindow::new(hinstance);
+        let pacer = Some(FramePacer::new(visual_hwnd, WM_APP_ANIM_TICK));
+        let effects = EffectsState::new(layout.visible_count);
+
+        settings.auto_hide = settings.auto_hide || flags.start_hidden;
 
         let mut app = Box::new(Self {
             hinstance,
             visual_hwnd,
             hit_windows: Vec::new(),
+            overflow_hwnd,
             gap_drop_hwnd,
             _gap_drop_target: gap_dt_opt,
             gap_drop_visible: false,
             ole_insert_idx: None,
             tray,
+            tooltip,
+            tooltip_timer_active: false,
+            tooltip_pending_idx: None,
+            pacer,
+            effects,
+            reduced_motion,
             settings,
             read_only_future_schema,
             icons_raw,
+            icons_rest,
+            overflow_img,
             shadow_cache,
             layout,
             dpi,
@@ -266,6 +331,7 @@ impl DockApp {
         unsafe {
             SetWindowLongPtrW(visual_hwnd, GWLP_USERDATA, app_ptr as isize);
             SetWindowLongPtrW(gap_drop_hwnd, GWLP_USERDATA, app_ptr as isize);
+            SetWindowLongPtrW(overflow_hwnd, GWLP_USERDATA, app_ptr as isize);
         }
 
         app.rebuild_hit_windows();
@@ -283,7 +349,6 @@ impl DockApp {
             }
         }
 
-        // First run with no pins (or explicit --settings): open Settings with Add actions ready.
         if (app.settings.pins.is_empty() && !flags.bench_startup) || flags.open_settings {
             app.open_settings(None, outcome.notice.as_deref());
         }
@@ -293,6 +358,7 @@ impl DockApp {
 
     fn metrics(&self) -> DockMetrics {
         DockMetrics {
+            edge: self.settings.edge,
             icon_dip: self.settings.icon_dip,
             gap_dip: self.settings.gap_dip,
             max_zoom: self.settings.max_zoom,
@@ -317,6 +383,17 @@ impl DockApp {
             .enumerate()
             .map(|(i, p)| shell::load_pin_icon_cached(p, peak_px, i as u32))
             .collect();
+        self.rebuild_rest_icons();
+    }
+
+    fn rebuild_rest_icons(&mut self) {
+        let sz = self.layout.icon_px.max(16) as u32;
+        self.icons_rest = self
+            .icons_raw
+            .iter()
+            .map(|raw| raw.resize_bilinear(sz, sz))
+            .collect();
+        self.overflow_img = BgraImage::overflow_icon(sz);
     }
 
     fn rebuild_hit_windows(&mut self) {
@@ -373,27 +450,72 @@ impl DockApp {
                 _drop_target: dt_opt,
             });
         }
+        self.effects.resize(self.layout.hit_rects.len());
     }
 
     pub fn render_visual(&mut self) {
         let w = self.layout.visual_rect.width().max(1) as u32;
         let h = self.layout.visual_rect.height().max(1) as u32;
         let mut canvas = BgraImage::new(w, h);
+        let now = Instant::now();
+        let pad = self.layout.shadow_pad_px;
+        let base_sz = self.layout.icon_px;
 
         for (idx, hit) in self.layout.hit_rects.iter().enumerate() {
-            let rel_x = hit.left - self.layout.visual_rect.left;
-            let rel_y = hit.top - self.layout.visual_rect.top;
-            let pad = self.layout.shadow_pad_px;
-            canvas.blit_over(&self.shadow_cache, rel_x - pad, rel_y - pad);
+            let (scale, cross_inward, swing_main) =
+                self.effects
+                    .transform_for(idx, now, base_sz, self.settings.hover_effect);
+            let draw_sz = ((base_sz as f32) * scale).round().max(16.0) as i32;
+            let grow = draw_sz - base_sz;
 
-            if let Some(raw) = self.icons_raw.get(idx) {
-                let icon =
-                    raw.resize_bilinear(self.layout.icon_px as u32, self.layout.icon_px as u32);
-                canvas.blit_over(&icon, rel_x, rel_y);
+            let mut rel_x = hit.left - self.layout.visual_rect.left;
+            let mut rel_y = hit.top - self.layout.visual_rect.top;
+
+            // Anchor icons along the monitor edge and grow/bounce INWARD toward screen center.
+            match self.layout.edge {
+                DockEdge::Bottom => {
+                    rel_x = rel_x - grow / 2 + swing_main;
+                    rel_y = rel_y - grow - cross_inward;
+                }
+                DockEdge::Top => {
+                    rel_x = rel_x - grow / 2 + swing_main;
+                    rel_y += cross_inward;
+                }
+                DockEdge::Left => {
+                    rel_x += cross_inward;
+                    rel_y = rel_y - grow / 2 + swing_main;
+                }
+                DockEdge::Right => {
+                    rel_x = rel_x - grow - cross_inward;
+                    rel_y = rel_y - grow / 2 + swing_main;
+                }
+            }
+
+            // Blit shadow behind the icon (pre-rendered, zero per-frame blur).
+            canvas.blit_over(
+                &self.shadow_cache,
+                hit.left - self.layout.visual_rect.left - pad,
+                hit.top - self.layout.visual_rect.top - pad,
+            );
+
+            if (scale - 1.0).abs() < 0.01 {
+                if let Some(rest) = self.icons_rest.get(idx) {
+                    canvas.blit_over(rest, rel_x, rel_y);
+                }
+            } else if let Some(raw) = self.icons_raw.get(idx) {
+                let zoomed = raw.resize_bilinear(draw_sz as u32, draw_sz as u32);
+                canvas.blit_over(&zoomed, rel_x, rel_y);
             }
         }
 
-        // Draw insertion preview bar during reorder drag or incoming OLE gap drop.
+        // Draw overflow button if pins exceed available span.
+        if let Some(ovf) = self.layout.overflow_rect {
+            let rx = ovf.left - self.layout.visual_rect.left;
+            let ry = ovf.top - self.layout.visual_rect.top;
+            canvas.blit_over(&self.shadow_cache, rx - pad, ry - pad);
+            canvas.blit_over(&self.overflow_img, rx, ry);
+        }
+
         let preview_idx = self
             .reorder
             .as_ref()
@@ -471,36 +593,111 @@ impl DockApp {
     }
 
     fn draw_insertion_bar(&self, canvas: &mut BgraImage, insert_idx: usize) {
-        let bar_x = if self.layout.hit_rects.is_empty() {
-            (canvas.width as i32) / 2
+        let horiz = self.layout.edge.is_horizontal();
+        let pos = if self.layout.hit_rects.is_empty() {
+            if horiz {
+                (canvas.width as i32) / 2
+            } else {
+                (canvas.height as i32) / 2
+            }
         } else if insert_idx == 0 {
-            self.layout.hit_rects[0].left - self.layout.visual_rect.left - 5
+            if horiz {
+                self.layout.hit_rects[0].left - self.layout.visual_rect.left - 5
+            } else {
+                self.layout.hit_rects[0].top - self.layout.visual_rect.top - 5
+            }
         } else if insert_idx >= self.layout.hit_rects.len() {
-            self.layout.hit_rects.last().unwrap().right - self.layout.visual_rect.left + 3
+            let last = self.layout.hit_rects.last().unwrap();
+            if horiz {
+                last.right - self.layout.visual_rect.left + 3
+            } else {
+                last.bottom - self.layout.visual_rect.top + 3
+            }
         } else {
-            let prev = self.layout.hit_rects[insert_idx - 1].right;
-            let next = self.layout.hit_rects[insert_idx].left;
-            (prev + next) / 2 - self.layout.visual_rect.left
+            let prev = &self.layout.hit_rects[insert_idx - 1];
+            let next = &self.layout.hit_rects[insert_idx];
+            if horiz {
+                (prev.right + next.left) / 2 - self.layout.visual_rect.left
+            } else {
+                (prev.bottom + next.top) / 2 - self.layout.visual_rect.top
+            }
         };
 
-        let y0 = self.layout.shadow_pad_px;
-        let y1 = (canvas.height as i32 - self.layout.shadow_pad_px).max(y0 + 1);
-        for y in y0..y1 {
-            for dx in -1..=2 {
-                let x = bar_x + dx;
+        let p0 = self.layout.shadow_pad_px;
+        let p1 = if horiz {
+            (canvas.height as i32 - self.layout.shadow_pad_px).max(p0 + 1)
+        } else {
+            (canvas.width as i32 - self.layout.shadow_pad_px).max(p0 + 1)
+        };
+
+        for cross in p0..p1 {
+            for d in -1..=2 {
+                let (x, y) = if horiz {
+                    (pos + d, cross)
+                } else {
+                    (cross, pos + d)
+                };
                 if x < 0 || x >= canvas.width as i32 || y < 0 || y >= canvas.height as i32 {
                     continue;
                 }
                 let idx = ((y * canvas.width as i32 + x) * 4) as usize;
-                let is_center = dx == 0 || dx == 1;
-                if is_center {
-                    // Bright white core (legible on dark and light backgrounds).
+                if d == 0 || d == 1 {
                     canvas.pixels[idx..idx + 4].copy_from_slice(&[255, 255, 255, 240]);
                 } else {
-                    // Dark subtle outline.
                     canvas.pixels[idx..idx + 4].copy_from_slice(&[0, 0, 0, 180]);
                 }
             }
+        }
+    }
+
+    fn start_animation(&self) {
+        if let Some(ref pacer) = self.pacer {
+            pacer.set_active(true);
+        }
+    }
+
+    fn set_hover(&mut self, idx: Option<usize>) {
+        // Freeze magnification during incoming OLE drags so targets don't move.
+        if self.gap_drop_visible {
+            return;
+        }
+        if self.effects.hovered == idx {
+            return;
+        }
+        self.effects.set_hover(
+            idx,
+            self.settings.hover_effect,
+            self.settings.max_zoom,
+            self.reduced_motion,
+        );
+        self.start_animation();
+
+        if let Some(i) = idx {
+            self.tooltip_pending_idx = Some(i);
+            if !self.tooltip_timer_active {
+                let id = unsafe {
+                    SetTimer(
+                        Some(self.visual_hwnd),
+                        TIMER_TOOLTIP_DELAY,
+                        TOOLTIP_DELAY_MS,
+                        None,
+                    )
+                };
+                self.tooltip_timer_active = id != 0;
+            }
+        } else {
+            self.cancel_tooltip();
+        }
+    }
+
+    fn cancel_tooltip(&mut self) {
+        self.tooltip_pending_idx = None;
+        if self.tooltip_timer_active {
+            let _ = unsafe { KillTimer(Some(self.visual_hwnd), TIMER_TOOLTIP_DELAY) };
+            self.tooltip_timer_active = false;
+        }
+        if let Some(ref mut tip) = self.tooltip {
+            tip.hide();
         }
     }
 
@@ -511,6 +708,7 @@ impl DockApp {
         self.gap_drop_visible = show;
         unsafe {
             if show {
+                self.cancel_tooltip();
                 let _ = SetWindowPos(
                     self.gap_drop_hwnd,
                     Some(HWND_TOPMOST),
@@ -570,10 +768,33 @@ impl DockApp {
                     }
                 }
             }
+            if let Some(ovf) = self.layout.overflow_rect {
+                unsafe {
+                    let _ = SetWindowPos(
+                        self.overflow_hwnd,
+                        Some(HWND_TOPMOST),
+                        ovf.left,
+                        ovf.top,
+                        ovf.width(),
+                        ovf.height(),
+                        SWP_NOACTIVATE,
+                    );
+                    let _ = ShowWindow(self.overflow_hwnd, SW_SHOWNOACTIVATE);
+                }
+            } else {
+                unsafe {
+                    let _ = ShowWindow(self.overflow_hwnd, SW_HIDE);
+                }
+            }
         } else {
+            self.cancel_tooltip();
             self.set_gap_drop_overlay(false);
+            if let Some(ref pacer) = self.pacer {
+                pacer.set_active(false);
+            }
             unsafe {
                 let _ = ShowWindow(self.visual_hwnd, SW_HIDE);
+                let _ = ShowWindow(self.overflow_hwnd, SW_HIDE);
             }
             for hw in &self.hit_windows {
                 unsafe {
@@ -588,9 +809,10 @@ impl DockApp {
 
     fn relayout(&mut self, rebuild_hits: bool) {
         self.dpi = unsafe { GetDpiForSystem() }.max(96);
+        self.reduced_motion = shell::reduced_motion_enabled();
         let work = shell::primary_work_area();
-        let auto_tb = shell::is_auto_hide_taskbar_bottom();
-        self.layout = compute_bottom_layout(
+        let auto_tb = shell::is_auto_hide_taskbar_on_edge(self.settings.edge);
+        self.layout = compute_layout(
             self.settings.pins.len(),
             work,
             self.dpi,
@@ -599,6 +821,7 @@ impl DockApp {
         );
         self.shadow_cache =
             BgraImage::soft_shadow(self.layout.icon_px as u32, self.layout.shadow_pad_px as u32);
+        self.rebuild_rest_icons();
         if rebuild_hits {
             self.rebuild_hit_windows();
         }
@@ -606,23 +829,22 @@ impl DockApp {
         self.apply_visibility();
     }
 
+    fn set_edge(&mut self, edge: DockEdge) {
+        self.settings.edge = edge;
+        self.persist_settings();
+        self.relayout(false);
+        self.sync_settings_ui();
+    }
+
     fn sync_settings_ui(&mut self) {
         if let Some(ref mut win) = self.settings_win {
-            win.sync_state(
-                &self.settings.pins,
-                self.settings.locked,
-                self.last_removed.is_some(),
-            );
+            win.sync_state(&self.settings, self.last_removed.is_some());
         }
     }
 
     fn open_settings(&mut self, select_idx: Option<usize>, notice: Option<&str>) {
         if let Some(ref mut win) = self.settings_win {
-            win.sync_state(
-                &self.settings.pins,
-                self.settings.locked,
-                self.last_removed.is_some(),
-            );
+            win.sync_state(&self.settings, self.last_removed.is_some());
             if let Some(i) = select_idx {
                 win.select_index(i);
             }
@@ -630,8 +852,7 @@ impl DockApp {
             return;
         }
         self.settings_win = SettingsWindow::open(
-            &self.settings.pins,
-            self.settings.locked,
+            &self.settings,
             self.last_removed.is_some(),
             notice,
             self.cmd_tx.clone(),
@@ -708,6 +929,28 @@ impl DockApp {
                     self.persist_settings();
                     self.sync_settings_ui();
                 }
+                SettingsCommand::UpdateAppearance {
+                    edge,
+                    hover_effect,
+                    click_effect,
+                    launch_effect,
+                    icon_dip,
+                    gap_dip,
+                    max_zoom,
+                } => {
+                    self.settings.edge = edge;
+                    self.settings.hover_effect = hover_effect;
+                    self.settings.click_effect = click_effect;
+                    self.settings.launch_effect = launch_effect;
+                    self.settings.icon_dip = icon_dip;
+                    self.settings.gap_dip = gap_dip;
+                    self.settings.max_zoom = max_zoom;
+                    self.persist_settings();
+                    self.relayout(true);
+                    self.reload_icons();
+                    self.render_visual();
+                    self.sync_settings_ui();
+                }
                 SettingsCommand::Closed => {
                     if let Some(mut win) = self.settings_win.take() {
                         win.close_and_cleanup();
@@ -720,21 +963,30 @@ impl DockApp {
     fn process_drop_events(&mut self) {
         while let Ok(evt) = self.drop_rx.try_recv() {
             match evt {
-                DropEvent::Enter { target, x, .. } => {
+                DropEvent::Enter { target, x, y } => {
                     if let DropTargetKind::Pin(_) = target
                         && !self.settings.locked
                     {
                         self.set_gap_drop_overlay(true);
-                        self.ole_insert_idx =
-                            Some(insertion_index_for_x(&self.layout.hit_rects, x));
+                        self.ole_insert_idx = Some(insertion_index_for_point(
+                            &self.layout.hit_rects,
+                            self.layout.edge,
+                            x,
+                            y,
+                        ));
                         self.render_visual();
                     }
                 }
-                DropEvent::Over { target, x, .. } => {
+                DropEvent::Over { target, x, y } => {
                     if matches!(target, DropTargetKind::GapOverlay | DropTargetKind::Pin(_))
                         && !self.settings.locked
                     {
-                        let idx = insertion_index_for_x(&self.layout.hit_rects, x);
+                        let idx = insertion_index_for_point(
+                            &self.layout.hit_rects,
+                            self.layout.edge,
+                            x,
+                            y,
+                        );
                         if self.ole_insert_idx != Some(idx) {
                             self.ole_insert_idx = Some(idx);
                             self.render_visual();
@@ -748,7 +1000,10 @@ impl DockApp {
                     }
                 }
                 DropEvent::Drop {
-                    target, x, paths, ..
+                    target,
+                    x,
+                    y,
+                    paths,
                 } => {
                     self.set_gap_drop_overlay(false);
                     match target {
@@ -765,16 +1020,10 @@ impl DockApp {
                                 self.sync_settings_ui();
                             }
                         }
-                        DropTargetKind::Pin(pin_idx) => {
-                            self.handle_pin_drop(pin_idx, &paths);
-                        }
+                        DropTargetKind::Pin(pin_idx) => self.handle_pin_drop(pin_idx, &paths),
                         DropTargetKind::GapOverlay => {
-                            // If dropped squarely over an app pin icon, handle icon replace or Open-with.
-                            if let Some(hit_idx) = self
-                                .layout
-                                .hit_rects
-                                .iter()
-                                .position(|r| x >= r.left && x < r.right)
+                            if let Some(hit_idx) =
+                                self.layout.hit_rects.iter().position(|r| r.contains(x, y))
                             {
                                 let p0 = Path::new(&paths[0]);
                                 if cache::is_supported_icon_image(p0)
@@ -791,7 +1040,12 @@ impl DockApp {
                                 }
                             }
                             if !self.settings.locked {
-                                let start_ins = insertion_index_for_x(&self.layout.hit_rects, x);
+                                let start_ins = insertion_index_for_point(
+                                    &self.layout.hit_rects,
+                                    self.layout.edge,
+                                    x,
+                                    y,
+                                );
                                 for (offset, p) in paths.into_iter().enumerate() {
                                     let label = config::derive_label(&p, "");
                                     let pos = (start_ins + offset).min(self.settings.pins.len());
@@ -815,7 +1069,6 @@ impl DockApp {
             return;
         };
         let p = Path::new(first);
-        // Dragging PNG/ICO/TIF onto a pin replaces its icon (stored as a local copy).
         if cache::is_supported_icon_image(p) && !self.settings.locked {
             if let Some(pin) = self.settings.pins.get_mut(pin_idx)
                 && let Ok(copy_path) = cache::store_icon_copy(p, &pin.id)
@@ -827,7 +1080,6 @@ impl DockApp {
             }
             return;
         }
-        // Otherwise, open the dropped document(s) with the target app pin.
         if let Some(pin) = self.settings.pins.get(pin_idx)
             && shell::pin_accepts_open_with(pin)
         {
@@ -897,6 +1149,7 @@ impl DockApp {
             self.visible,
             self.settings.locked,
             self.settings.auto_hide,
+            self.settings.edge,
             self.single_layer_compare,
         );
         match cmd {
@@ -924,6 +1177,10 @@ impl DockApp {
                 self.persist_settings();
                 self.sync_settings_ui();
             }
+            CMD_EDGE_BOTTOM => self.set_edge(DockEdge::Bottom),
+            CMD_EDGE_TOP => self.set_edge(DockEdge::Top),
+            CMD_EDGE_LEFT => self.set_edge(DockEdge::Left),
+            CMD_EDGE_RIGHT => self.set_edge(DockEdge::Right),
             CMD_AUTO_HIDE_TOGGLE => {
                 self.settings.auto_hide = !self.settings.auto_hide;
                 self.manual_hide = false;
@@ -931,9 +1188,7 @@ impl DockApp {
                 self.persist_settings();
                 self.apply_visibility();
             }
-            CMD_COMPARE_SINGLE_LAYER => {
-                self.toggle_single_layer_compare();
-            }
+            CMD_COMPARE_SINGLE_LAYER => self.toggle_single_layer_compare(),
             CMD_EXIT => {
                 self.cleanup();
                 unsafe { PostQuitMessage(0) };
@@ -944,6 +1199,11 @@ impl DockApp {
 
     pub fn cleanup(&mut self) {
         self.cancel_dwell_timer();
+        self.cancel_tooltip();
+        self.pacer.take();
+        if let Some(mut tip) = self.tooltip.take() {
+            tip.cleanup();
+        }
         if let Some(mut win) = self.settings_win.take() {
             win.close_and_cleanup();
         }
@@ -964,6 +1224,10 @@ impl DockApp {
         if !self.gap_drop_hwnd.0.is_null() {
             let _ = unsafe { DestroyWindow(self.gap_drop_hwnd) };
             self.gap_drop_hwnd = HWND(null_mut());
+        }
+        if !self.overflow_hwnd.0.is_null() {
+            let _ = unsafe { DestroyWindow(self.overflow_hwnd) };
+            self.overflow_hwnd = HWND(null_mut());
         }
         if !self.visual_hwnd.0.is_null() {
             let _ = unsafe { DestroyWindow(self.visual_hwnd) };
@@ -1024,6 +1288,19 @@ unsafe extern "system" fn visual_wnd_proc(
         }
 
         match msg {
+            WM_APP_ANIM_TICK => {
+                let keep_going = app.effects.step(
+                    Instant::now(),
+                    app.settings.anim_speed_ms,
+                    app.settings.hover_effect,
+                    app.reduced_motion,
+                );
+                app.render_visual();
+                if !keep_going && let Some(ref pacer) = app.pacer {
+                    pacer.set_active(false);
+                }
+                return LRESULT(0);
+            }
             WM_APP_SETTINGS => {
                 app.process_settings_commands();
                 return LRESULT(0);
@@ -1060,8 +1337,25 @@ unsafe extern "system" fn visual_wnd_proc(
                 }
                 return LRESULT(0);
             }
+            WM_TIMER if wparam.0 == TIMER_TOOLTIP_DELAY => {
+                let _ = unsafe { KillTimer(Some(app.visual_hwnd), TIMER_TOOLTIP_DELAY) };
+                app.tooltip_timer_active = false;
+                if let Some(idx) = app.tooltip_pending_idx
+                    && let (Some(pin), Some(rect)) =
+                        (app.settings.pins.get(idx), app.layout.hit_rects.get(idx))
+                    && let Some(ref mut tip) = app.tooltip
+                {
+                    tip.show_for(
+                        &pin.label,
+                        *rect,
+                        app.layout.edge,
+                        shell::primary_work_area(),
+                    );
+                }
+                return LRESULT(0);
+            }
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED => {
-                app.relayout(false);
+                app.relayout(true);
                 return LRESULT(0);
             }
             WM_DESTROY => {
@@ -1087,6 +1381,7 @@ unsafe extern "system" fn hit_wnd_proc(
 
         match msg {
             WM_LBUTTONDOWN => {
+                app.cancel_tooltip();
                 let mut pt = POINT::default();
                 let _ = unsafe { GetCursorPos(&mut pt) };
                 app.reorder = Some(DragReorderState {
@@ -1100,18 +1395,41 @@ unsafe extern "system" fn hit_wnd_proc(
                 return LRESULT(0);
             }
             WM_MOUSEMOVE => {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                unsafe {
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+
                 if let Some(ref mut r) = app.reorder {
                     let mut pt = POINT::default();
                     let _ = unsafe { GetCursorPos(&mut pt) };
                     let moved = (pt.x - r.start_x).abs() > 6 || (pt.y - r.start_y).abs() > 6;
                     if !app.settings.locked && (r.active || moved) {
                         r.active = true;
-                        let new_ins = insertion_index_for_x(&app.layout.hit_rects, pt.x);
+                        let new_ins = insertion_index_for_point(
+                            &app.layout.hit_rects,
+                            app.layout.edge,
+                            pt.x,
+                            pt.y,
+                        );
                         if r.insert_at != new_ins {
                             r.insert_at = new_ins;
                             app.render_visual();
                         }
                     }
+                } else {
+                    app.set_hover(Some(idx));
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSELEAVE => {
+                if app.effects.hovered == Some(idx) {
+                    app.set_hover(None);
                 }
                 return LRESULT(0);
             }
@@ -1126,7 +1444,6 @@ unsafe extern "system" fn hit_wnd_proc(
                 let _ = unsafe { ReleaseCapture() };
                 if let Some(r) = app.reorder.take() {
                     if r.active && !app.settings.locked {
-                        // Only reorder if released near the dock; dragging off never deletes!
                         let mut pt = POINT::default();
                         let _ = unsafe { GetCursorPos(&mut pt) };
                         let pad = 64;
@@ -1150,12 +1467,24 @@ unsafe extern "system" fn hit_wnd_proc(
                         }
                         app.render_visual();
                     } else if let Some(pin) = app.settings.pins.get(idx) {
+                        app.effects.trigger_click_bounce(
+                            idx,
+                            app.settings.click_effect,
+                            app.reduced_motion,
+                        );
+                        app.effects.trigger_launch_bounce(
+                            idx,
+                            app.settings.launch_effect,
+                            app.reduced_motion,
+                        );
+                        app.start_animation();
                         shell::launch_pin(pin, None);
                     }
                 }
                 return LRESULT(0);
             }
             WM_RBUTTONUP => {
+                app.cancel_tooltip();
                 let cmd = app
                     .tray
                     .show_pin_menu(app.settings.locked, app.last_removed.is_some());
@@ -1198,6 +1527,27 @@ unsafe extern "system" fn hit_wnd_proc(
             }
             _ => {}
         }
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+unsafe extern "system" fn overflow_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut DockApp;
+    if !ptr.is_null() && msg == WM_LBUTTONUP {
+        let app = unsafe { &mut *ptr };
+        if let Some(chosen) = app
+            .tray
+            .show_overflow_menu(&app.settings.pins, app.layout.visible_count)
+            && let Some(pin) = app.settings.pins.get(chosen)
+        {
+            shell::launch_pin(pin, None);
+        }
+        return LRESULT(0);
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }

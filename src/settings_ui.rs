@@ -1,20 +1,21 @@
-use crate::config;
+use crate::config::{self, Settings};
 use crate::drag_drop::{DropEvent, DropTargetKind, OleDropTarget};
-use crate::model::{PinItem, PinKind};
+use crate::model::{ClickEffect, DockEdge, HoverEffect, LaunchEffect, PinItem, PinKind};
 use crate::shell::{self, InstalledApp, to_wide};
 use std::sync::mpsc::Sender;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, DEFAULT_GUI_FONT, GetStockObject, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{IDropTarget, RegisterDragDrop, RevokeDragDrop};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, ES_AUTOHSCROLL, GWLP_USERDATA, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowTextW, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, LBS_NOTIFY,
-    MB_ICONINFORMATION, MB_OK, MessageBoxW, RegisterClassW, SW_SHOW, SendMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_DESTROY, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_TOOLWINDOW, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL,
+    CB_SETCURSEL, CBS_DROPDOWNLIST, CreateWindowExW, DefWindowProcW, DestroyWindow, ES_AUTOHSCROLL,
+    GWLP_USERDATA, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, LB_ADDSTRING,
+    LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, LBS_NOTIFY, MB_ICONINFORMATION, MB_OK,
+    MessageBoxW, RegisterClassW, SW_SHOW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowTextW, ShowWindow, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_SETFONT, WNDCLASSW,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::PCWSTR;
 
@@ -38,18 +39,42 @@ const IDC_OPEN_FOLDER: i32 = 2022;
 const IDC_DROP_ZONE: i32 = 2023;
 const IDC_STATUS: i32 = 2024;
 
-// App-picker popup IDs
+// Stage 3 appearance & effects controls
+const IDC_EDGE: i32 = 2030;
+const IDC_HOVER_EFF: i32 = 2031;
+const IDC_CLICK_EFF: i32 = 2032;
+const IDC_LAUNCH_EFF: i32 = 2033;
+const IDC_ICON_SIZE: i32 = 2034;
+const IDC_GAP_SIZE: i32 = 2035;
+const IDC_MAX_ZOOM: i32 = 2036;
+const IDC_APPLY_PREFS: i32 = 2037;
+
 const IDC_APP_LIST: i32 = 2101;
 const IDC_APP_OK: i32 = 2102;
 const IDC_APP_CANCEL: i32 = 2103;
 
 pub enum SettingsCommand {
     AddPin(PinItem),
-    UpdatePin { index: usize, pin: PinItem },
+    UpdatePin {
+        index: usize,
+        pin: PinItem,
+    },
     RemovePin(usize),
-    MovePin { from: usize, to: usize },
+    MovePin {
+        from: usize,
+        to: usize,
+    },
     UndoRemove,
     SetLocked(bool),
+    UpdateAppearance {
+        edge: DockEdge,
+        hover_effect: HoverEffect,
+        click_effect: ClickEffect,
+        launch_effect: LaunchEffect,
+        icon_dip: f32,
+        gap_dip: f32,
+        max_zoom: f32,
+    },
     Closed,
 }
 
@@ -62,6 +87,13 @@ pub struct SettingsWindow {
     wdir_edit: HWND,
     icon_edit: HWND,
     lock_chk: HWND,
+    edge_cb: HWND,
+    hover_cb: HWND,
+    click_cb: HWND,
+    launch_cb: HWND,
+    size_edit: HWND,
+    gap_edit: HWND,
+    zoom_edit: HWND,
     status: HWND,
     drop_zone: HWND,
     _drop_target: Option<IDropTarget>,
@@ -77,8 +109,7 @@ pub struct SettingsWindow {
 impl SettingsWindow {
     #[allow(clippy::too_many_arguments)]
     pub fn open(
-        pins: &[PinItem],
-        locked: bool,
+        settings: &Settings,
         can_undo: bool,
         notice: Option<&str>,
         cmd_tx: Sender<SettingsCommand>,
@@ -98,7 +129,6 @@ impl SettingsWindow {
         };
         unsafe { RegisterClassW(&wc) };
 
-        // Tool window style: keeps Settings out of taskbar and Alt+Tab while still accepting focus.
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW,
@@ -106,9 +136,9 @@ impl SettingsWindow {
                 PCWSTR(to_wide("Personal Dock — Settings").as_ptr()),
                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
                 160,
-                120,
+                100,
                 700,
-                510,
+                575,
                 None,
                 None,
                 Some(hinst),
@@ -171,7 +201,7 @@ impl SettingsWindow {
             16,
             16,
             245,
-            310,
+            340,
             IDC_LIST,
         );
 
@@ -180,7 +210,7 @@ impl SettingsWindow {
             "Add File...",
             base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
             16,
-            336,
+            366,
             78,
             28,
             IDC_ADD_FILE,
@@ -190,7 +220,7 @@ impl SettingsWindow {
             "Add Folder...",
             base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
             99,
-            336,
+            366,
             80,
             28,
             IDC_ADD_FOLDER,
@@ -200,7 +230,7 @@ impl SettingsWindow {
             "Add App...",
             base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
             184,
-            336,
+            366,
             77,
             28,
             IDC_ADD_APP,
@@ -211,7 +241,7 @@ impl SettingsWindow {
             "Move Up",
             base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
             16,
-            370,
+            400,
             78,
             26,
             IDC_MOVE_UP,
@@ -221,7 +251,7 @@ impl SettingsWindow {
             "Move Down",
             base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
             99,
-            370,
+            400,
             80,
             26,
             IDC_MOVE_DOWN,
@@ -231,7 +261,7 @@ impl SettingsWindow {
             "Undo Remove",
             base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
             184,
-            370,
+            400,
             77,
             26,
             IDC_UNDO,
@@ -240,15 +270,15 @@ impl SettingsWindow {
         let drop_zone = mk_ctrl(
             "STATIC",
             "   Drop files, folders, or shortcuts here to pin them",
-            base | WS_BORDER.0 | 0x0200, /* SS_CENTERIMAGE */
+            base | WS_BORDER.0 | 0x0200,
             16,
-            406,
+            436,
             245,
-            42,
+            46,
             IDC_DROP_ZONE,
         );
 
-        // Right column: editor fields
+        // Right column: pin editor
         mk_ctrl("STATIC", "Label:", base, 280, 20, 85, 20, 0);
         let lbl_edit = mk_ctrl(
             "EDIT",
@@ -260,50 +290,46 @@ impl SettingsWindow {
             24,
             IDC_EDIT_LABEL,
         );
-
-        mk_ctrl("STATIC", "Target / AUMID:", base, 280, 56, 85, 20, 0);
+        mk_ctrl("STATIC", "Target / AUMID:", base, 280, 52, 85, 20, 0);
         let tgt_edit = mk_ctrl(
             "EDIT",
             "",
             base | WS_BORDER.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
             370,
-            52,
+            48,
             300,
             24,
             IDC_EDIT_TARGET,
         );
-
-        mk_ctrl("STATIC", "Arguments:", base, 280, 92, 85, 20, 0);
+        mk_ctrl("STATIC", "Arguments:", base, 280, 84, 85, 20, 0);
         let args_edit = mk_ctrl(
             "EDIT",
             "",
             base | WS_BORDER.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
             370,
-            88,
+            80,
             300,
             24,
             IDC_EDIT_ARGS,
         );
-
-        mk_ctrl("STATIC", "Work Dir:", base, 280, 128, 85, 20, 0);
+        mk_ctrl("STATIC", "Work Dir:", base, 280, 116, 85, 20, 0);
         let wdir_edit = mk_ctrl(
             "EDIT",
             "",
             base | WS_BORDER.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
             370,
-            124,
+            112,
             300,
             24,
             IDC_EDIT_WORKDIR,
         );
-
-        mk_ctrl("STATIC", "Custom Icon:", base, 280, 164, 85, 20, 0);
+        mk_ctrl("STATIC", "Custom Icon:", base, 280, 148, 85, 20, 0);
         let icon_edit = mk_ctrl(
             "EDIT",
             "",
             base | WS_BORDER.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
             370,
-            160,
+            144,
             224,
             24,
             IDC_EDIT_ICON,
@@ -313,7 +339,7 @@ impl SettingsWindow {
             "Browse...",
             base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
             600,
-            159,
+            143,
             70,
             26,
             IDC_BROWSE_ICON,
@@ -324,7 +350,7 @@ impl SettingsWindow {
             "Save Changes",
             base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
             370,
-            200,
+            180,
             110,
             28,
             IDC_SAVE_PIN,
@@ -334,10 +360,154 @@ impl SettingsWindow {
             "Remove Pin",
             base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
             490,
-            200,
+            180,
             100,
             28,
             IDC_REMOVE_PIN,
+        );
+
+        // Appearance & effects section
+        mk_ctrl("STATIC", "Edge:", base, 280, 228, 70, 20, 0);
+        let edge_cb = mk_ctrl(
+            "COMBOBOX",
+            "",
+            base | CBS_DROPDOWNLIST as u32 | WS_TABSTOP.0,
+            355,
+            224,
+            110,
+            120,
+            IDC_EDGE,
+        );
+        for lbl in ["Bottom", "Top", "Left", "Right"] {
+            unsafe {
+                SendMessageW(
+                    edge_cb,
+                    CB_ADDSTRING,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(to_wide(lbl).as_ptr() as isize)),
+                );
+            }
+        }
+
+        mk_ctrl("STATIC", "Hover:", base, 480, 228, 55, 20, 0);
+        let hover_cb = mk_ctrl(
+            "COMBOBOX",
+            "",
+            base | CBS_DROPDOWNLIST as u32 | WS_TABSTOP.0,
+            540,
+            224,
+            130,
+            120,
+            IDC_HOVER_EFF,
+        );
+        for lbl in ["None", "Magnify", "Swing"] {
+            unsafe {
+                SendMessageW(
+                    hover_cb,
+                    CB_ADDSTRING,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(to_wide(lbl).as_ptr() as isize)),
+                );
+            }
+        }
+
+        mk_ctrl("STATIC", "Click:", base, 280, 262, 70, 20, 0);
+        let click_cb = mk_ctrl(
+            "COMBOBOX",
+            "",
+            base | CBS_DROPDOWNLIST as u32 | WS_TABSTOP.0,
+            355,
+            258,
+            110,
+            100,
+            IDC_CLICK_EFF,
+        );
+        for lbl in ["None", "Bounce"] {
+            unsafe {
+                SendMessageW(
+                    click_cb,
+                    CB_ADDSTRING,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(to_wide(lbl).as_ptr() as isize)),
+                );
+            }
+        }
+
+        mk_ctrl("STATIC", "Launch:", base, 480, 262, 55, 20, 0);
+        let launch_cb = mk_ctrl(
+            "COMBOBOX",
+            "",
+            base | CBS_DROPDOWNLIST as u32 | WS_TABSTOP.0,
+            540,
+            258,
+            130,
+            100,
+            IDC_LAUNCH_EFF,
+        );
+        for lbl in ["None", "Bounce"] {
+            unsafe {
+                SendMessageW(
+                    launch_cb,
+                    CB_ADDSTRING,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(to_wide(lbl).as_ptr() as isize)),
+                );
+            }
+        }
+
+        mk_ctrl("STATIC", "Icon DIP:", base, 280, 298, 65, 20, 0);
+        let size_edit = mk_ctrl(
+            "EDIT",
+            "",
+            base | WS_BORDER.0 | WS_TABSTOP.0,
+            350,
+            294,
+            52,
+            24,
+            IDC_ICON_SIZE,
+        );
+        mk_ctrl("STATIC", "Gap:", base, 415, 298, 35, 20, 0);
+        let gap_edit = mk_ctrl(
+            "EDIT",
+            "",
+            base | WS_BORDER.0 | WS_TABSTOP.0,
+            452,
+            294,
+            48,
+            24,
+            IDC_GAP_SIZE,
+        );
+        mk_ctrl("STATIC", "Zoom:", base, 512, 298, 42, 20, 0);
+        let zoom_edit = mk_ctrl(
+            "EDIT",
+            "",
+            base | WS_BORDER.0 | WS_TABSTOP.0,
+            558,
+            294,
+            52,
+            24,
+            IDC_MAX_ZOOM,
+        );
+
+        mk_ctrl(
+            "BUTTON",
+            "Apply Appearance & Effects",
+            base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
+            280,
+            330,
+            200,
+            28,
+            IDC_APPLY_PREFS,
+        );
+        mk_ctrl(
+            "BUTTON",
+            "Open Settings Folder",
+            base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
+            495,
+            330,
+            175,
+            28,
+            IDC_OPEN_FOLDER,
         );
 
         let lock_chk = mk_ctrl(
@@ -345,20 +515,10 @@ impl SettingsWindow {
             "Lock items (blocks add, edit, reorder, remove)",
             base | BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
             280,
-            252,
+            372,
             350,
             24,
             IDC_LOCK,
-        );
-        mk_ctrl(
-            "BUTTON",
-            "Open Settings Folder",
-            base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
-            280,
-            290,
-            160,
-            28,
-            IDC_OPEN_FOLDER,
         );
 
         let status = mk_ctrl(
@@ -366,9 +526,9 @@ impl SettingsWindow {
             notice.unwrap_or("Ready. Closing Settings does not exit the dock."),
             base,
             280,
-            340,
+            412,
             390,
-            100,
+            70,
             IDC_STATUS,
         );
 
@@ -394,11 +554,18 @@ impl SettingsWindow {
             wdir_edit,
             icon_edit,
             lock_chk,
+            edge_cb,
+            hover_cb,
+            click_cb,
+            launch_cb,
+            size_edit,
+            gap_edit,
+            zoom_edit,
             status,
             drop_zone,
             _drop_target: dt_opt,
-            pins_snapshot: pins.to_vec(),
-            locked,
+            pins_snapshot: settings.pins.clone(),
+            locked: settings.locked,
             can_undo,
             selected: None,
             cmd_tx,
@@ -413,7 +580,7 @@ impl SettingsWindow {
             let _ = SetForegroundWindow(hwnd);
         }
 
-        win.sync_state(pins, locked, can_undo);
+        win.sync_state(settings, can_undo);
         Some(win)
     }
 
@@ -440,9 +607,9 @@ impl SettingsWindow {
         }
     }
 
-    pub fn sync_state(&mut self, pins: &[PinItem], locked: bool, can_undo: bool) {
-        self.pins_snapshot = pins.to_vec();
-        self.locked = locked;
+    pub fn sync_state(&mut self, settings: &Settings, can_undo: bool) {
+        self.pins_snapshot = settings.pins.clone();
+        self.locked = settings.locked;
         self.can_undo = can_undo;
 
         unsafe {
@@ -461,12 +628,56 @@ impl SettingsWindow {
                     Some(LPARAM(text.as_ptr() as isize)),
                 );
             }
-            let chk = if locked { 1usize } else { 0usize };
             SendMessageW(
                 self.lock_chk,
                 BM_SETCHECK,
-                Some(WPARAM(chk)),
+                Some(WPARAM(usize::from(settings.locked))),
                 Some(LPARAM(0)),
+            );
+            SendMessageW(
+                self.edge_cb,
+                CB_SETCURSEL,
+                Some(WPARAM(settings.edge.as_index())),
+                Some(LPARAM(0)),
+            );
+            let h_idx = match settings.hover_effect {
+                HoverEffect::None => 0,
+                HoverEffect::Magnify => 1,
+                HoverEffect::Swing => 2,
+            };
+            SendMessageW(
+                self.hover_cb,
+                CB_SETCURSEL,
+                Some(WPARAM(h_idx)),
+                Some(LPARAM(0)),
+            );
+            SendMessageW(
+                self.click_cb,
+                CB_SETCURSEL,
+                Some(WPARAM(usize::from(
+                    settings.click_effect == ClickEffect::Bounce,
+                ))),
+                Some(LPARAM(0)),
+            );
+            SendMessageW(
+                self.launch_cb,
+                CB_SETCURSEL,
+                Some(WPARAM(usize::from(
+                    settings.launch_effect == LaunchEffect::Bounce,
+                ))),
+                Some(LPARAM(0)),
+            );
+            let _ = SetWindowTextW(
+                self.size_edit,
+                PCWSTR(to_wide(&format!("{:.0}", settings.icon_dip)).as_ptr()),
+            );
+            let _ = SetWindowTextW(
+                self.gap_edit,
+                PCWSTR(to_wide(&format!("{:.0}", settings.gap_dip)).as_ptr()),
+            );
+            let _ = SetWindowTextW(
+                self.zoom_edit,
+                PCWSTR(to_wide(&format!("{:.2}", settings.max_zoom)).as_ptr()),
             );
         }
 
@@ -575,9 +786,7 @@ unsafe extern "system" fn settings_wnd_proc(
             WM_COMMAND => {
                 let id = (wparam.0 & 0xFFFF) as i32;
                 let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
-                if id == IDC_LIST && code == 1
-                /* LBN_SELCHANGE */
-                {
+                if id == IDC_LIST && code == 1 {
                     let sel = unsafe {
                         SendMessageW(win.list, LB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0
                     };
@@ -616,7 +825,6 @@ unsafe extern "system" fn settings_wnd_proc(
                             win.set_status("Dock is locked. Unlock to add items.");
                             return LRESULT(0);
                         }
-                        win.set_status("Loading installed apps on demand...");
                         let apps = shell::enumerate_installed_apps_on_demand();
                         if apps.is_empty() {
                             unsafe {
@@ -636,8 +844,6 @@ unsafe extern "system" fn settings_wnd_proc(
                                 chosen.aumid,
                             )));
                             win.set_status("Added packaged app pin.");
-                        } else {
-                            win.set_status("App picker cancelled.");
                         }
                     }
                     IDC_BROWSE_ICON => {
@@ -670,21 +876,16 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                     }
                     IDC_REMOVE_PIN => {
-                        if win.locked {
-                            win.set_status("Dock is locked. Unlock to remove items.");
-                            return LRESULT(0);
-                        }
-                        if let Some(idx) = win.selected {
+                        if !win.locked
+                            && let Some(idx) = win.selected
+                        {
                             win.send(SettingsCommand::RemovePin(idx));
                             win.set_status("Removed pin (Undo Remove available).");
                         }
                     }
                     IDC_MOVE_UP => {
-                        if win.locked {
-                            win.set_status("Dock is locked. Unlock to reorder items.");
-                            return LRESULT(0);
-                        }
-                        if let Some(idx) = win.selected
+                        if !win.locked
+                            && let Some(idx) = win.selected
                             && idx > 0
                         {
                             win.selected = Some(idx - 1);
@@ -695,11 +896,8 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                     }
                     IDC_MOVE_DOWN => {
-                        if win.locked {
-                            win.set_status("Dock is locked. Unlock to reorder items.");
-                            return LRESULT(0);
-                        }
-                        if let Some(idx) = win.selected
+                        if !win.locked
+                            && let Some(idx) = win.selected
                             && idx + 1 < win.pins_snapshot.len()
                         {
                             win.selected = Some(idx + 1);
@@ -710,15 +908,9 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                     }
                     IDC_UNDO => {
-                        if win.locked {
-                            win.set_status("Dock is locked. Unlock to undo removal.");
-                            return LRESULT(0);
-                        }
-                        if win.can_undo {
+                        if !win.locked && win.can_undo {
                             win.send(SettingsCommand::UndoRemove);
                             win.set_status("Restored last removed pin.");
-                        } else {
-                            win.set_status("Nothing to undo.");
                         }
                     }
                     IDC_LOCK => {
@@ -733,9 +925,86 @@ unsafe extern "system" fn settings_wnd_proc(
                         } == 1;
                         win.send(SettingsCommand::SetLocked(checked));
                     }
-                    IDC_OPEN_FOLDER => {
-                        shell::open_folder(&config::settings_dir());
+                    IDC_APPLY_PREFS => {
+                        let e_idx = unsafe {
+                            SendMessageW(
+                                win.edge_cb,
+                                CB_GETCURSEL,
+                                Some(WPARAM(0)),
+                                Some(LPARAM(0)),
+                            )
+                            .0
+                        }
+                        .max(0) as usize;
+                        let h_idx = unsafe {
+                            SendMessageW(
+                                win.hover_cb,
+                                CB_GETCURSEL,
+                                Some(WPARAM(0)),
+                                Some(LPARAM(0)),
+                            )
+                            .0
+                        };
+                        let c_idx = unsafe {
+                            SendMessageW(
+                                win.click_cb,
+                                CB_GETCURSEL,
+                                Some(WPARAM(0)),
+                                Some(LPARAM(0)),
+                            )
+                            .0
+                        };
+                        let l_idx = unsafe {
+                            SendMessageW(
+                                win.launch_cb,
+                                CB_GETCURSEL,
+                                Some(WPARAM(0)),
+                                Some(LPARAM(0)),
+                            )
+                            .0
+                        };
+                        let icon_dip = get_edit_text(win.size_edit)
+                            .trim()
+                            .parse::<f32>()
+                            .unwrap_or(48.0)
+                            .clamp(24.0, 96.0);
+                        let gap_dip = get_edit_text(win.gap_edit)
+                            .trim()
+                            .parse::<f32>()
+                            .unwrap_or(8.0)
+                            .clamp(0.0, 32.0);
+                        let max_zoom = get_edit_text(win.zoom_edit)
+                            .trim()
+                            .parse::<f32>()
+                            .unwrap_or(1.4)
+                            .clamp(1.0, 2.2);
+                        let hover_effect = match h_idx {
+                            0 => HoverEffect::None,
+                            2 => HoverEffect::Swing,
+                            _ => HoverEffect::Magnify,
+                        };
+                        let click_effect = if c_idx == 0 {
+                            ClickEffect::None
+                        } else {
+                            ClickEffect::Bounce
+                        };
+                        let launch_effect = if l_idx == 0 {
+                            LaunchEffect::None
+                        } else {
+                            LaunchEffect::Bounce
+                        };
+                        win.send(SettingsCommand::UpdateAppearance {
+                            edge: DockEdge::from_index(e_idx),
+                            hover_effect,
+                            click_effect,
+                            launch_effect,
+                            icon_dip,
+                            gap_dip,
+                            max_zoom,
+                        });
+                        win.set_status("Applied appearance & effects.");
                     }
+                    IDC_OPEN_FOLDER => shell::open_folder(&config::settings_dir()),
                     _ => {}
                 }
                 return LRESULT(0);
@@ -744,13 +1013,10 @@ unsafe extern "system" fn settings_wnd_proc(
                 win.send(SettingsCommand::Closed);
                 return LRESULT(0);
             }
-            WM_DESTROY => {
-                return LRESULT(0);
-            }
+            WM_DESTROY => return LRESULT(0),
             _ => {}
         }
     }
-    let _ = COLORREF(0);
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
@@ -912,7 +1178,7 @@ unsafe extern "system" fn picker_wnd_proc(
             WM_COMMAND => {
                 let id = (wparam.0 & 0xFFFF) as i32;
                 let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
-                if id == IDC_APP_OK || (id == IDC_APP_LIST && code == 2/* LBN_DBLCLK */) {
+                if id == IDC_APP_OK || (id == IDC_APP_LIST && code == 2) {
                     let sel = unsafe {
                         SendMessageW(st.list, LB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0
                     };

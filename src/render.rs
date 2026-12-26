@@ -61,6 +61,35 @@ impl BgraImage {
         img
     }
 
+    /// Generates a crisp overflow chevron icon ("...") for pins beyond the available span.
+    pub fn overflow_icon(size: u32) -> Self {
+        let mut img = Self::new(size, size);
+        let r = (size as f32 * 0.11).max(2.0);
+        let cy = size as f32 * 0.5;
+        let centers = [size as f32 * 0.25, size as f32 * 0.5, size as f32 * 0.75];
+
+        for y in 0..size {
+            for x in 0..size {
+                let fx = x as f32 + 0.5;
+                let fy = y as f32 + 0.5;
+                let mut cov = 0.0f32;
+                for &cx in &centers {
+                    let dist = ((fx - cx) * (fx - cx) + (fy - cy) * (fy - cy)).sqrt();
+                    cov = cov.max((r + 0.5 - dist).clamp(0.0, 1.0));
+                }
+                if cov > 0.0 {
+                    let a = (cov * 235.0).round() as u8;
+                    let idx = ((y * size + x) * 4) as usize;
+                    img.pixels[idx] = a;
+                    img.pixels[idx + 1] = a;
+                    img.pixels[idx + 2] = a;
+                    img.pixels[idx + 3] = a;
+                }
+            }
+        }
+        img
+    }
+
     /// Generates a soft cached drop shadow matching the icon size.
     pub fn soft_shadow(icon_size: u32, pad: u32) -> Self {
         let w = icon_size + pad * 2;

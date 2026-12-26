@@ -1,4 +1,4 @@
-use crate::model::{DockEdge, PinItem, PinKind};
+use crate::model::{ClickEffect, DockEdge, HoverEffect, LaunchEffect, PinItem, PinKind};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Write;
@@ -16,6 +16,9 @@ pub struct Settings {
     pub gap_dip: f32,
     pub max_zoom: f32,
     pub anim_speed_ms: u32,
+    pub hover_effect: HoverEffect,
+    pub click_effect: ClickEffect,
+    pub launch_effect: LaunchEffect,
     pub reveal_dwell_ms: u32,
     pub hide_delay_ms: u32,
     pub locked: bool,
@@ -32,6 +35,9 @@ impl Default for Settings {
             gap_dip: 8.0,
             max_zoom: 1.4,
             anim_speed_ms: 160,
+            hover_effect: HoverEffect::Magnify,
+            click_effect: ClickEffect::Bounce,
+            launch_effect: LaunchEffect::Bounce,
             reveal_dwell_ms: 250,
             hide_delay_ms: 600,
             locked: false,

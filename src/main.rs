@@ -4,11 +4,14 @@ mod app;
 mod cache;
 mod config;
 mod drag_drop;
+mod effects;
 mod model;
+mod pacer;
 mod raw_input;
 mod render;
 mod settings_ui;
 mod shell;
+mod tooltip;
 mod tray;
 
 use std::ffi::OsStr;

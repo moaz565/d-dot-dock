@@ -1,5 +1,5 @@
 use crate::cache;
-use crate::model::{PinItem, PinKind, RectPx};
+use crate::model::{DockEdge, PinItem, PinKind, RectPx};
 use crate::render::{BgraImage, premultiply_bgra};
 use std::ffi::OsStr;
 use std::mem::size_of;
@@ -17,16 +17,17 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CoCreateInstance};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    ABE_BOTTOM, ABM_GETSTATE, ABM_GETTASKBARPOS, ABS_AUTOHIDE, AO_NONE, APPBARDATA,
-    ApplicationActivationManager, BHID_EnumItems, FOLDERID_AppsFolder, FOS_FILEMUSTEXIST,
-    FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog,
-    IApplicationActivationManager, IEnumShellItems, IFileOpenDialog, IShellItem,
+    ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETSTATE, ABM_GETTASKBARPOS, ABS_AUTOHIDE,
+    AO_NONE, APPBARDATA, ApplicationActivationManager, BHID_EnumItems, FOLDERID_AppsFolder,
+    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
+    FileOpenDialog, IApplicationActivationManager, IEnumShellItems, IFileOpenDialog, IShellItem,
     IShellItemImageFactory, SHAppBarMessage, SHCreateItemFromParsingName, SHELLEXECUTEINFOW,
     SHGetKnownFolderItem, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY, SIIGBF_BIGGERSIZEOK,
     SIIGBF_ICONONLY, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    SPI_GETWORKAREA, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SW_SHOWNORMAL,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -428,8 +429,8 @@ pub fn pin_accepts_open_with(pin: &PinItem) -> bool {
     }
 }
 
-/// Returns true if the Windows taskbar is set to auto-hide on the bottom edge.
-pub fn is_auto_hide_taskbar_bottom() -> bool {
+/// Returns true if the Windows taskbar is set to auto-hide on the given monitor edge.
+pub fn is_auto_hide_taskbar_on_edge(edge: DockEdge) -> bool {
     let mut abd = APPBARDATA {
         cbSize: size_of::<APPBARDATA>() as u32,
         ..Default::default()
@@ -439,7 +440,30 @@ pub fn is_auto_hide_taskbar_bottom() -> bool {
         return false;
     }
     let ok = unsafe { SHAppBarMessage(ABM_GETTASKBARPOS, &mut abd) };
-    ok != 0 && abd.uEdge == ABE_BOTTOM
+    if ok == 0 {
+        return false;
+    }
+    let target = match edge {
+        DockEdge::Bottom => ABE_BOTTOM,
+        DockEdge::Top => ABE_TOP,
+        DockEdge::Left => ABE_LEFT,
+        DockEdge::Right => ABE_RIGHT,
+    };
+    abd.uEdge == target
+}
+
+/// Returns true if Windows reduced-animation preference is enabled (client area animations off).
+pub fn reduced_motion_enabled() -> bool {
+    let mut enabled: i32 = 1;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut enabled as *mut _ as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    ok.is_ok() && enabled == 0
 }
 
 /// Primary monitor work area as `RectPx`.
