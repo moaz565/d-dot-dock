@@ -101,13 +101,19 @@ impl EffectsState {
         }
     }
 
-    #[allow(dead_code)]
     pub fn stop_launch_bounce(&mut self, idx: usize) {
         if let Some(item) = self.items.get_mut(idx)
             && item.bounce_repeat
+            && let Some(start) = item.bounce_start
         {
-            item.bounce_start = None;
+            // Finish the current bounce cycle smoothly back to rest instead of snapping mid-air.
+            let elapsed_s = start.elapsed().as_secs_f32();
+            let cycle_s = 1.0 / 2.1;
+            let cycle_num = (elapsed_s / cycle_s).floor() + 1.0;
+            let end_ms = (cycle_num * cycle_s * 1000.0).ceil() as u32;
             item.bounce_repeat = false;
+            item.bounce_duration_ms = end_ms.max(elapsed_s as u32 * 1000 + 1);
+            item.bounce_start = Some(start);
         }
     }
 
