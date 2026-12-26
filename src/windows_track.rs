@@ -272,10 +272,38 @@ pub fn window_matches_pin(win: &TrackedWindow, pin: &PinItem) -> bool {
             {
                 return true;
             }
-            if win.exe_path.is_empty() {
+            if win.exe_path.is_empty() && win.aumid.is_empty() {
                 return false;
             }
-            normalize_path(&win.exe_path) == normalize_path(&pin.target)
+            if !win.exe_path.is_empty()
+                && normalize_path(&win.exe_path) == normalize_path(&pin.target)
+            {
+                return true;
+            }
+            // Handle Windows 11 redirect stubs (e.g. System32\notepad.exe -> WindowsApps\...\Notepad.exe)
+            // by matching the executable filename (still strictly exe-only, never window titles).
+            if let (Some(pin_name), Some(win_name)) = (
+                Path::new(&pin.target).file_name().and_then(|s| s.to_str()),
+                Path::new(&win.exe_path)
+                    .file_name()
+                    .and_then(|s| s.to_str()),
+            ) && pin_name.eq_ignore_ascii_case(win_name)
+            {
+                return true;
+            }
+            // Handle UWP stub launchers (e.g. calc.exe -> ApplicationFrameHost hosting WindowsCalculator AUMID).
+            let pin_stem = Path::new(&pin.target)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if pin_stem == "calc" && win.aumid.to_ascii_lowercase().contains("windowscalculator") {
+                return true;
+            }
+            if pin_stem == "notepad" && win.aumid.to_ascii_lowercase().contains("windowsnotepad") {
+                return true;
+            }
+            false
         }
     }
 }
@@ -410,6 +438,33 @@ mod tests {
         assert!(!window_matches_pin(&np_win, &doc_pin));
         assert!(window_matches_pin(&calc_win, &app_pin));
         assert!(!window_matches_pin(&calc_win, &exe_pin));
+
+        // Win11 redirect stub matching: System32\calc.exe -> ApplicationFrameHost w/ WindowsCalculator AUMID
+        let calc_stub = PinItem::new_path("Calculator", "C:\\Windows\\System32\\calc.exe");
+        let uwp_calc_win = TrackedWindow {
+            hwnd: HWND::default(),
+            pid: 3,
+            title: "Calculator".into(),
+            exe_path: "C:\\Windows\\System32\\ApplicationFrameHost.exe".into(),
+            aumid: "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into(),
+            rect: RectPx::default(),
+            minimized: false,
+        };
+        assert!(window_matches_pin(&uwp_calc_win, &calc_stub));
+
+        // Win11 redirect stub matching: System32\notepad.exe -> WindowsApps\...\Notepad.exe
+        let store_np_win = TrackedWindow {
+            hwnd: HWND::default(),
+            pid: 4,
+            title: "Untitled - Notepad".into(),
+            exe_path:
+                "C:\\Program Files\\WindowsApps\\Microsoft.WindowsNotepad_11\\Notepad\\Notepad.exe"
+                    .into(),
+            aumid: String::new(),
+            rect: RectPx::default(),
+            minimized: false,
+        };
+        assert!(window_matches_pin(&store_np_win, &exe_pin));
     }
 
     #[test]

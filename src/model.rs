@@ -275,8 +275,9 @@ pub fn compute_layout(
     let slot_count = (visible_count + usize::from(has_overflow)).max(1) as i32;
     let content_main = slot_count * icon_px + (slot_count - 1) * gap_px;
     let extra_zoom = ((icon_px as f32) * (metrics.max_zoom - 1.0)).ceil() as i32;
-    let bounce_pad = ((icon_px as f32) * 0.28).ceil() as i32;
-    let extra_cross = extra_zoom.max(bounce_pad);
+    let bounce_pad = ((icon_px as f32) * 0.30).ceil() as i32;
+    // Reserve BOTH peak zoom AND peak bounce simultaneously so clicking a magnified icon never clips.
+    let extra_cross = extra_zoom + bounce_pad + 4;
 
     let taskbar_guard = if auto_hide_taskbar_on_edge {
         (8.0 * scale).round() as i32
@@ -587,6 +588,44 @@ mod tests {
                 assert!(r.right <= layout.visual_rect.right);
                 assert!(r.top >= layout.visual_rect.top);
                 assert!(r.bottom <= layout.visual_rect.bottom);
+            }
+        }
+    }
+
+    #[test]
+    fn peak_zoom_plus_bounce_fits_inside_visual_rect() {
+        let work = RectPx {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        for edge in [
+            DockEdge::Bottom,
+            DockEdge::Top,
+            DockEdge::Left,
+            DockEdge::Right,
+        ] {
+            let layout = compute_layout(
+                5,
+                work,
+                120,
+                DockMetrics {
+                    edge,
+                    max_zoom: 1.4,
+                    ..Default::default()
+                },
+                false,
+            );
+            let icon_px = layout.icon_px;
+            let grow = ((icon_px as f32) * 0.4).ceil() as i32;
+            let bounce = ((icon_px as f32) * 0.28).ceil() as i32;
+            let r = layout.hit_rects[0];
+            match edge {
+                DockEdge::Bottom => assert!(r.top - grow - bounce >= layout.visual_rect.top),
+                DockEdge::Top => assert!(r.bottom + grow + bounce <= layout.visual_rect.bottom),
+                DockEdge::Left => assert!(r.right + grow + bounce <= layout.visual_rect.right),
+                DockEdge::Right => assert!(r.left - grow - bounce >= layout.visual_rect.left),
             }
         }
     }
