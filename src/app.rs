@@ -41,10 +41,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GWL_ID, GWLP_USERDATA,
-    GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST, KillTimer, LWA_ALPHA, MB_ICONWARNING, MB_OK,
-    MessageBoxW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GWLP_USERDATA, GetCursorPos,
+    GetWindowLongPtrW, HWND_TOPMOST, KillTimer, LWA_ALPHA, MB_ICONWARNING, MB_OK, MessageBoxW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA,
     UpdateLayeredWindow, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_INPUT,
     WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETTINGCHANGE,
@@ -66,8 +66,14 @@ const HIT_CLASS: &str = "PersonalDock.HitTarget";
 const GAP_DROP_CLASS: &str = "PersonalDock.GapDrop";
 const OVERFLOW_CLASS: &str = "PersonalDock.Overflow";
 
+struct HitContext {
+    app: *mut DockApp,
+    idx: usize,
+}
+
 struct HitWindow {
     hwnd: HWND,
+    ctx: *mut HitContext,
     _drop_target: Option<IDropTarget>,
 }
 
@@ -401,7 +407,13 @@ impl DockApp {
             if hw._drop_target.take().is_some() {
                 let _ = unsafe { RevokeDragDrop(hw.hwnd) };
             }
-            let _ = unsafe { DestroyWindow(hw.hwnd) };
+            unsafe {
+                SetWindowLongPtrW(hw.hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(hw.hwnd);
+                if !hw.ctx.is_null() {
+                    drop(Box::from_raw(hw.ctx));
+                }
+            }
         }
 
         let app_ptr: *mut DockApp = self;
@@ -426,10 +438,10 @@ impl DockApp {
                 continue;
             };
 
+            let ctx = Box::into_raw(Box::new(HitContext { app: app_ptr, idx }));
             unsafe {
                 let _ = SetLayeredWindowAttributes(hit, COLORREF(0), 1, LWA_ALPHA);
-                SetWindowLongPtrW(hit, GWLP_USERDATA, app_ptr as isize);
-                SetWindowLongPtrW(hit, GWL_ID, idx as isize);
+                SetWindowLongPtrW(hit, GWLP_USERDATA, ctx as isize);
             }
 
             let dt: IDropTarget = OleDropTarget::new(
@@ -447,6 +459,7 @@ impl DockApp {
 
             self.hit_windows.push(HitWindow {
                 hwnd: hit,
+                ctx,
                 _drop_target: dt_opt,
             });
         }
@@ -1216,7 +1229,13 @@ impl DockApp {
             if hw._drop_target.take().is_some() {
                 let _ = unsafe { RevokeDragDrop(hw.hwnd) };
             }
-            let _ = unsafe { DestroyWindow(hw.hwnd) };
+            unsafe {
+                SetWindowLongPtrW(hw.hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(hw.hwnd);
+                if !hw.ctx.is_null() {
+                    drop(Box::from_raw(hw.ctx));
+                }
+            }
         }
         if self._gap_drop_target.take().is_some() {
             let _ = unsafe { RevokeDragDrop(self.gap_drop_hwnd) };
@@ -1374,10 +1393,11 @@ unsafe extern "system" fn hit_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut DockApp;
-    if !ptr.is_null() {
-        let app = unsafe { &mut *ptr };
-        let idx = unsafe { GetWindowLongPtrW(hwnd, GWL_ID) } as usize;
+    let ctx_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut HitContext;
+    if !ctx_ptr.is_null() {
+        let ctx = unsafe { &*ctx_ptr };
+        let app = unsafe { &mut *ctx.app };
+        let idx = ctx.idx;
 
         match msg {
             WM_LBUTTONDOWN => {

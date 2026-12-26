@@ -458,6 +458,28 @@ pub fn insertion_index_for_point(hit_rects: &[RectPx], edge: DockEdge, x: i32, y
     hit_rects.len()
 }
 
+/// Clean 5-pin starter set for everyday testing (all 4 edges stay compact).
+#[allow(dead_code)]
+pub fn default_starter_pins() -> Vec<PinItem> {
+    let sys32 = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let s = format!("{sys32}\\System32");
+    let w = sys32;
+    let downloads = std::env::var("USERPROFILE")
+        .map(|u| format!("{u}\\Downloads"))
+        .unwrap_or_else(|_| "C:\\".to_string());
+
+    vec![
+        PinItem::new_path("File Explorer", format!("{w}\\explorer.exe")),
+        PinItem::new_path("Notepad", format!("{s}\\notepad.exe")),
+        PinItem::new_path("Calculator", format!("{s}\\calc.exe")),
+        PinItem::new_path(
+            "PowerShell",
+            format!("{s}\\WindowsPowerShell\\v1.0\\powershell.exe"),
+        ),
+        PinItem::new_path("Downloads", downloads),
+    ]
+}
+
 /// 20-pin benchmark fixture using standard Windows 11 system apps and folders.
 #[allow(dead_code)]
 pub fn benchmark_fixture_pins() -> Vec<PinItem> {
