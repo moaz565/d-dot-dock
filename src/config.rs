@@ -1,4 +1,6 @@
-use crate::model::{ClickEffect, DockEdge, HoverEffect, LaunchEffect, PinItem, PinKind};
+use crate::model::{
+    ClickEffect, DockEdge, HoverEffect, LaunchEffect, PinItem, PinKind, VisibilityMode,
+};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Write;
@@ -19,10 +21,14 @@ pub struct Settings {
     pub hover_effect: HoverEffect,
     pub click_effect: ClickEffect,
     pub launch_effect: LaunchEffect,
+    pub visibility_mode: VisibilityMode,
     pub reveal_dwell_ms: u32,
     pub hide_delay_ms: u32,
     pub locked: bool,
     pub auto_hide: bool,
+    pub hotkey_enabled: bool,
+    pub hotkey_vk: u32,
+    pub hotkey_mods: u32,
     pub pins: Vec<PinItem>,
 }
 
@@ -38,10 +44,14 @@ impl Default for Settings {
             hover_effect: HoverEffect::Magnify,
             click_effect: ClickEffect::Bounce,
             launch_effect: LaunchEffect::Bounce,
+            visibility_mode: VisibilityMode::Always,
             reveal_dwell_ms: 250,
             hide_delay_ms: 600,
             locked: false,
             auto_hide: false,
+            hotkey_enabled: true,
+            hotkey_vk: 0x20,
+            hotkey_mods: 0x0002 | 0x0001 | 0x4000,
             pins: Vec::new(),
         }
     }

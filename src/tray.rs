@@ -35,6 +35,7 @@ pub const PIN_CMD_REMOVE: usize = 3004;
 pub const PIN_CMD_UNDO: usize = 3005;
 
 pub const OVERFLOW_CMD_BASE: usize = 4000;
+pub const WINDOW_CMD_BASE: usize = 5000;
 
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s)
@@ -288,6 +289,50 @@ impl TrayIcon {
         let _ = unsafe { DestroyMenu(hmenu) };
         if cmd.0 as usize >= OVERFLOW_CMD_BASE {
             Some(cmd.0 as usize - OVERFLOW_CMD_BASE)
+        } else {
+            None
+        }
+    }
+
+    pub fn show_window_picker_menu(&self, titles: &[String]) -> Option<usize> {
+        let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
+            return None;
+        };
+        for (i, title) in titles.iter().enumerate() {
+            let short = if title.chars().count() > 48 {
+                let mut s: String = title.chars().take(45).collect();
+                s.push_str("...");
+                s
+            } else {
+                title.clone()
+            };
+            let label = to_wide(&short);
+            unsafe {
+                let _ = AppendMenuW(
+                    hmenu,
+                    MF_STRING,
+                    WINDOW_CMD_BASE + i,
+                    PCWSTR(label.as_ptr()),
+                );
+            }
+        }
+        let mut pt = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut pt) };
+        let _ = unsafe { SetForegroundWindow(self.hwnd) };
+        let cmd = unsafe {
+            TrackPopupMenu(
+                hmenu,
+                TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
+                pt.x,
+                pt.y,
+                Some(0),
+                self.hwnd,
+                None,
+            )
+        };
+        let _ = unsafe { DestroyMenu(hmenu) };
+        if cmd.0 as usize >= WINDOW_CMD_BASE {
+            Some(cmd.0 as usize - WINDOW_CMD_BASE)
         } else {
             None
         }

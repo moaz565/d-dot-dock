@@ -1,6 +1,9 @@
+use crate::autostart;
 use crate::config::{self, Settings};
 use crate::drag_drop::{DropEvent, DropTargetKind, OleDropTarget};
-use crate::model::{ClickEffect, DockEdge, HoverEffect, LaunchEffect, PinItem, PinKind};
+use crate::model::{
+    ClickEffect, DockEdge, HoverEffect, LaunchEffect, PinItem, PinKind, VisibilityMode,
+};
 use crate::shell::{self, InstalledApp, to_wide};
 use std::sync::mpsc::Sender;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -48,6 +51,8 @@ const IDC_ICON_SIZE: i32 = 2034;
 const IDC_GAP_SIZE: i32 = 2035;
 const IDC_MAX_ZOOM: i32 = 2036;
 const IDC_APPLY_PREFS: i32 = 2037;
+const IDC_VIS_MODE: i32 = 2038;
+const IDC_AUTOSTART: i32 = 2039;
 
 const IDC_APP_LIST: i32 = 2101;
 const IDC_APP_OK: i32 = 2102;
@@ -71,6 +76,7 @@ pub enum SettingsCommand {
         hover_effect: HoverEffect,
         click_effect: ClickEffect,
         launch_effect: LaunchEffect,
+        visibility_mode: VisibilityMode,
         icon_dip: f32,
         gap_dip: f32,
         max_zoom: f32,
@@ -87,10 +93,12 @@ pub struct SettingsWindow {
     wdir_edit: HWND,
     icon_edit: HWND,
     lock_chk: HWND,
+    autostart_chk: HWND,
     edge_cb: HWND,
     hover_cb: HWND,
     click_cb: HWND,
     launch_cb: HWND,
+    vis_cb: HWND,
     size_edit: HWND,
     gap_edit: HWND,
     zoom_edit: HWND,
@@ -512,14 +520,45 @@ impl SettingsWindow {
 
         let lock_chk = mk_ctrl(
             "BUTTON",
-            "Lock items (blocks add, edit, reorder, remove)",
+            "Lock items",
             base | BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
             280,
             372,
-            350,
+            110,
             24,
             IDC_LOCK,
         );
+        let autostart_chk = mk_ctrl(
+            "BUTTON",
+            "Start at sign-in",
+            base | BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
+            400,
+            372,
+            130,
+            24,
+            IDC_AUTOSTART,
+        );
+        mk_ctrl("STATIC", "Mode:", base, 534, 376, 38, 20, 0);
+        let vis_cb = mk_ctrl(
+            "COMBOBOX",
+            "",
+            base | CBS_DROPDOWNLIST as u32 | WS_TABSTOP.0,
+            574,
+            372,
+            96,
+            100,
+            IDC_VIS_MODE,
+        );
+        for lbl in ["Always", "Auto-hide", "Dodge"] {
+            unsafe {
+                SendMessageW(
+                    vis_cb,
+                    CB_ADDSTRING,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(to_wide(lbl).as_ptr() as isize)),
+                );
+            }
+        }
 
         let status = mk_ctrl(
             "STATIC",
@@ -554,10 +593,12 @@ impl SettingsWindow {
             wdir_edit,
             icon_edit,
             lock_chk,
+            autostart_chk,
             edge_cb,
             hover_cb,
             click_cb,
             launch_cb,
+            vis_cb,
             size_edit,
             gap_edit,
             zoom_edit,
@@ -632,6 +673,23 @@ impl SettingsWindow {
                 self.lock_chk,
                 BM_SETCHECK,
                 Some(WPARAM(usize::from(settings.locked))),
+                Some(LPARAM(0)),
+            );
+            SendMessageW(
+                self.autostart_chk,
+                BM_SETCHECK,
+                Some(WPARAM(usize::from(autostart::is_enabled()))),
+                Some(LPARAM(0)),
+            );
+            let v_idx = match settings.visibility_mode {
+                VisibilityMode::Always => 0,
+                VisibilityMode::AutoHide => 1,
+                VisibilityMode::Dodge => 2,
+            };
+            SendMessageW(
+                self.vis_cb,
+                CB_SETCURSEL,
+                Some(WPARAM(v_idx)),
                 Some(LPARAM(0)),
             );
             SendMessageW(
@@ -925,6 +983,35 @@ unsafe extern "system" fn settings_wnd_proc(
                         } == 1;
                         win.send(SettingsCommand::SetLocked(checked));
                     }
+                    IDC_AUTOSTART => {
+                        let checked = unsafe {
+                            SendMessageW(
+                                win.autostart_chk,
+                                BM_GETCHECK,
+                                Some(WPARAM(0)),
+                                Some(LPARAM(0)),
+                            )
+                            .0
+                        } == 1;
+                        match autostart::set_enabled(checked) {
+                            Ok(()) => win.set_status(if checked {
+                                "Start at sign-in enabled (Task Scheduler)."
+                            } else {
+                                "Start at sign-in removed."
+                            }),
+                            Err(e) => {
+                                win.set_status(&e);
+                                unsafe {
+                                    SendMessageW(
+                                        win.autostart_chk,
+                                        BM_SETCHECK,
+                                        Some(WPARAM(usize::from(autostart::is_enabled()))),
+                                        Some(LPARAM(0)),
+                                    );
+                                }
+                            }
+                        }
+                    }
                     IDC_APPLY_PREFS => {
                         let e_idx = unsafe {
                             SendMessageW(
@@ -993,11 +1080,21 @@ unsafe extern "system" fn settings_wnd_proc(
                         } else {
                             LaunchEffect::Bounce
                         };
+                        let v_idx = unsafe {
+                            SendMessageW(win.vis_cb, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0)))
+                                .0
+                        };
+                        let visibility_mode = match v_idx {
+                            1 => VisibilityMode::AutoHide,
+                            2 => VisibilityMode::Dodge,
+                            _ => VisibilityMode::Always,
+                        };
                         win.send(SettingsCommand::UpdateAppearance {
                             edge: DockEdge::from_index(e_idx),
                             hover_effect,
                             click_effect,
                             launch_effect,
+                            visibility_mode,
                             icon_dip,
                             gap_dip,
                             max_zoom,

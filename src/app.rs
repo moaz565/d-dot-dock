@@ -3,9 +3,10 @@ use crate::cache;
 use crate::config::{self, Settings};
 use crate::drag_drop::{DropEvent, DropTargetKind, OleDropTarget};
 use crate::effects::EffectsState;
+use crate::hotkey::{GlobalHotkey, HOTKEY_ID_TOGGLE};
 use crate::model::{
-    DockEdge, DockLayout, DockMetrics, PinItem, benchmark_fixture_pins, compute_layout,
-    insertion_index_for_point,
+    DockEdge, DockLayout, DockMetrics, PinItem, VisibilityMode, benchmark_fixture_pins,
+    compute_layout, insertion_index_for_point,
 };
 use crate::pacer::FramePacer;
 use crate::raw_input;
@@ -19,6 +20,7 @@ use crate::tray::{
     PIN_CMD_EDIT, PIN_CMD_LAUNCH_AGAIN, PIN_CMD_OPEN, PIN_CMD_REMOVE, PIN_CMD_UNDO, TrayIcon,
     WM_APP_TRAY,
 };
+use crate::windows_track::{self, TrackedWindow, WinEventTracker};
 use std::mem::size_of;
 use std::path::Path;
 use std::ptr::null_mut;
@@ -46,20 +48,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_HIDE, SW_SHOWNOACTIVATE,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA,
-    UpdateLayeredWindow, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_INPUT,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    UpdateLayeredWindow, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY,
+    WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
 const TIMER_REVEAL_DWELL: usize = 1;
 const TIMER_TOOLTIP_DELAY: usize = 2;
+const TIMER_WIN_COALESCE: usize = 3;
 const TOOLTIP_DELAY_MS: u32 = 420;
+const WIN_COALESCE_MS: u32 = 120;
 
 const WM_APP_SETTINGS: u32 = 0x8000 + 20;
 const WM_APP_DROP: u32 = 0x8000 + 21;
 const WM_APP_ANIM_TICK: u32 = 0x8000 + 22;
+const WM_APP_WIN_EVENT: u32 = 0x8000 + 23;
 
 const VISUAL_CLASS: &str = "PersonalDock.Visual";
 const HIT_CLASS: &str = "PersonalDock.HitTarget";
@@ -106,6 +111,12 @@ pub struct DockApp {
     pacer: Option<FramePacer>,
     effects: EffectsState,
     reduced_motion: bool,
+    win_tracker: Option<WinEventTracker>,
+    win_coalesce_active: bool,
+    tracked_windows: Vec<TrackedWindow>,
+    pin_running: Vec<bool>,
+    fullscreen_suppressed: bool,
+    hotkey: Option<GlobalHotkey>,
     settings: Settings,
     read_only_future_schema: bool,
     icons_raw: Vec<BgraImage>,
@@ -288,6 +299,23 @@ impl DockApp {
         let tooltip = TooltipWindow::new(hinstance);
         let pacer = Some(FramePacer::new(visual_hwnd, WM_APP_ANIM_TICK));
         let effects = EffectsState::new(layout.visible_count);
+        let win_tracker = Some(WinEventTracker::start(visual_hwnd, WM_APP_WIN_EVENT));
+        let mut hotkey = GlobalHotkey::new(visual_hwnd);
+        if settings.hotkey_enabled
+            && let Err(msg) = hotkey.register(settings.hotkey_mods, settings.hotkey_vk)
+        {
+            eprintln!("{msg}");
+        }
+        let tracked_windows = windows_track::enumerate_user_windows();
+        let pin_running: Vec<bool> = settings
+            .pins
+            .iter()
+            .map(|p| {
+                tracked_windows
+                    .iter()
+                    .any(|w| windows_track::window_matches_pin(w, p))
+            })
+            .collect();
 
         settings.auto_hide = settings.auto_hide || flags.start_hidden;
 
@@ -307,6 +335,12 @@ impl DockApp {
             pacer,
             effects,
             reduced_motion,
+            win_tracker,
+            win_coalesce_active: false,
+            tracked_windows,
+            pin_running,
+            fullscreen_suppressed: false,
+            hotkey: Some(hotkey),
             settings,
             read_only_future_schema,
             icons_raw,
@@ -519,6 +553,11 @@ impl DockApp {
                 let zoomed = raw.resize_bilinear(draw_sz as u32, draw_sz as u32);
                 canvas.blit_over(&zoomed, rel_x, rel_y);
             }
+
+            // High-contrast running indicator dot (white core + dark outline for any background).
+            if self.pin_running.get(idx).copied().unwrap_or(false) {
+                self.draw_running_dot(&mut canvas, hit);
+            }
         }
 
         // Draw overflow button if pins exceed available span.
@@ -602,6 +641,150 @@ impl DockApp {
         if self.bench_startup && !self.bench_logged {
             self.bench_logged = true;
             log_startup_timing();
+        }
+    }
+
+    fn draw_running_dot(&self, canvas: &mut BgraImage, hit: &crate::model::RectPx) {
+        let (cx, cy) = match self.layout.edge {
+            DockEdge::Bottom => (
+                hit.left + hit.width() / 2 - self.layout.visual_rect.left,
+                hit.bottom - self.layout.visual_rect.top + 6,
+            ),
+            DockEdge::Top => (
+                hit.left + hit.width() / 2 - self.layout.visual_rect.left,
+                hit.top - self.layout.visual_rect.top - 6,
+            ),
+            DockEdge::Left => (
+                hit.left - self.layout.visual_rect.left - 6,
+                hit.top + hit.height() / 2 - self.layout.visual_rect.top,
+            ),
+            DockEdge::Right => (
+                hit.right - self.layout.visual_rect.left + 6,
+                hit.top + hit.height() / 2 - self.layout.visual_rect.top,
+            ),
+        };
+        let cw = canvas.width as i32;
+        let ch = canvas.height as i32;
+        for dy in -4..=4 {
+            for dx in -4..=4 {
+                let d2 = dx * dx + dy * dy;
+                if d2 > 14 {
+                    continue;
+                }
+                let x = cx + dx;
+                let y = cy + dy;
+                if x < 0 || x >= cw || y < 0 || y >= ch {
+                    continue;
+                }
+                let idx = ((y * cw + x) * 4) as usize;
+                if d2 <= 6 {
+                    canvas.pixels[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]);
+                } else {
+                    canvas.pixels[idx..idx + 4].copy_from_slice(&[0, 0, 0, 210]);
+                }
+            }
+        }
+    }
+
+    fn refresh_windows_state(&mut self) {
+        let prev_running = self.pin_running.clone();
+        self.tracked_windows = windows_track::enumerate_user_windows();
+        self.pin_running = self
+            .settings
+            .pins
+            .iter()
+            .map(|p| {
+                self.tracked_windows
+                    .iter()
+                    .any(|w| windows_track::window_matches_pin(w, p))
+            })
+            .collect();
+
+        let mut changed = prev_running != self.pin_running;
+        for (i, &is_run) in self.pin_running.iter().enumerate() {
+            if is_run && !prev_running.get(i).copied().unwrap_or(false) {
+                self.effects.stop_launch_bounce(i);
+                changed = true;
+            }
+        }
+
+        // Fullscreen suppression (never confuses maximized windows with fullscreen).
+        let fs = windows_track::is_foreground_fullscreen();
+        if fs != self.fullscreen_suppressed {
+            self.fullscreen_suppressed = fs;
+            if fs {
+                self.visible = false;
+            } else if !self.manual_hide && self.settings.visibility_mode != VisibilityMode::AutoHide
+            {
+                self.visible = true;
+            }
+            self.apply_visibility();
+            return;
+        }
+
+        // Dodge visibility mode (event-driven, zero polling).
+        if !self.fullscreen_suppressed
+            && !self.manual_hide
+            && self.settings.visibility_mode == VisibilityMode::Dodge
+        {
+            let overlaps =
+                windows_track::any_window_overlaps(&self.tracked_windows, self.layout.visual_rect);
+            let want_visible = !overlaps;
+            if self.visible != want_visible {
+                self.visible = want_visible;
+                self.apply_visibility();
+                return;
+            }
+        }
+
+        if changed {
+            self.render_visual();
+        }
+    }
+
+    fn handle_pin_left_click(&mut self, idx: usize) {
+        let Some(pin) = self.settings.pins.get(idx).cloned() else {
+            return;
+        };
+        let matches: Vec<TrackedWindow> = self
+            .tracked_windows
+            .iter()
+            .filter(|w| windows_track::window_matches_pin(w, &pin))
+            .cloned()
+            .collect();
+
+        match matches.len() {
+            0 => {
+                self.effects.trigger_click_bounce(
+                    idx,
+                    self.settings.click_effect,
+                    self.reduced_motion,
+                );
+                self.effects.trigger_launch_bounce(
+                    idx,
+                    self.settings.launch_effect,
+                    self.reduced_motion,
+                );
+                self.start_animation();
+                shell::launch_pin(&pin, None);
+            }
+            1 => {
+                self.effects.trigger_click_bounce(
+                    idx,
+                    self.settings.click_effect,
+                    self.reduced_motion,
+                );
+                self.start_animation();
+                windows_track::focus_window(matches[0].hwnd);
+            }
+            _ => {
+                let titles: Vec<String> = matches.iter().map(|m| m.title.clone()).collect();
+                if let Some(pick) = self.tray.show_window_picker_menu(&titles)
+                    && let Some(chosen) = matches.get(pick)
+                {
+                    windows_track::focus_window(chosen.hwnd);
+                }
+            }
         }
     }
 
@@ -947,6 +1130,7 @@ impl DockApp {
                     hover_effect,
                     click_effect,
                     launch_effect,
+                    visibility_mode,
                     icon_dip,
                     gap_dip,
                     max_zoom,
@@ -955,6 +1139,8 @@ impl DockApp {
                     self.settings.hover_effect = hover_effect;
                     self.settings.click_effect = click_effect;
                     self.settings.launch_effect = launch_effect;
+                    self.settings.visibility_mode = visibility_mode;
+                    self.settings.auto_hide = visibility_mode == VisibilityMode::AutoHide;
                     self.settings.icon_dip = icon_dip;
                     self.settings.gap_dip = gap_dip;
                     self.settings.max_zoom = max_zoom;
@@ -1213,6 +1399,14 @@ impl DockApp {
     pub fn cleanup(&mut self) {
         self.cancel_dwell_timer();
         self.cancel_tooltip();
+        if self.win_coalesce_active {
+            let _ = unsafe { KillTimer(Some(self.visual_hwnd), TIMER_WIN_COALESCE) };
+            self.win_coalesce_active = false;
+        }
+        self.win_tracker.take();
+        if let Some(mut hk) = self.hotkey.take() {
+            hk.unregister();
+        }
         self.pacer.take();
         if let Some(mut tip) = self.tooltip.take() {
             tip.cleanup();
@@ -1317,6 +1511,34 @@ unsafe extern "system" fn visual_wnd_proc(
                 app.render_visual();
                 if !keep_going && let Some(ref pacer) = app.pacer {
                     pacer.set_active(false);
+                }
+                return LRESULT(0);
+            }
+            WM_APP_WIN_EVENT => {
+                if !app.win_coalesce_active {
+                    let id = unsafe {
+                        SetTimer(
+                            Some(app.visual_hwnd),
+                            TIMER_WIN_COALESCE,
+                            WIN_COALESCE_MS,
+                            None,
+                        )
+                    };
+                    app.win_coalesce_active = id != 0;
+                }
+                return LRESULT(0);
+            }
+            WM_TIMER if wparam.0 == TIMER_WIN_COALESCE => {
+                let _ = unsafe { KillTimer(Some(app.visual_hwnd), TIMER_WIN_COALESCE) };
+                app.win_coalesce_active = false;
+                app.refresh_windows_state();
+                return LRESULT(0);
+            }
+            WM_HOTKEY if wparam.0 as i32 == HOTKEY_ID_TOGGLE => {
+                if !app.fullscreen_suppressed {
+                    app.visible = !app.visible;
+                    app.manual_hide = !app.visible;
+                    app.apply_visibility();
                 }
                 return LRESULT(0);
             }
@@ -1486,20 +1708,21 @@ unsafe extern "system" fn hit_wnd_proc(
                             }
                         }
                         app.render_visual();
-                    } else if let Some(pin) = app.settings.pins.get(idx) {
-                        app.effects.trigger_click_bounce(
-                            idx,
-                            app.settings.click_effect,
-                            app.reduced_motion,
-                        );
-                        app.effects.trigger_launch_bounce(
-                            idx,
-                            app.settings.launch_effect,
-                            app.reduced_motion,
-                        );
-                        app.start_animation();
-                        shell::launch_pin(pin, None);
+                    } else {
+                        app.handle_pin_left_click(idx);
                     }
+                }
+                return LRESULT(0);
+            }
+            WM_MBUTTONUP => {
+                if let Some(pin) = app.settings.pins.get(idx) {
+                    app.effects.trigger_launch_bounce(
+                        idx,
+                        app.settings.launch_effect,
+                        app.reduced_motion,
+                    );
+                    app.start_animation();
+                    shell::launch_pin(pin, None);
                 }
                 return LRESULT(0);
             }

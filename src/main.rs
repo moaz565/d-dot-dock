@@ -1,10 +1,12 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod autostart;
 mod cache;
 mod config;
 mod drag_drop;
 mod effects;
+mod hotkey;
 mod model;
 mod pacer;
 mod raw_input;
@@ -13,6 +15,7 @@ mod settings_ui;
 mod shell;
 mod tooltip;
 mod tray;
+mod windows_track;
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
