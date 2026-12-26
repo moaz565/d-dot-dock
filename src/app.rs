@@ -899,8 +899,10 @@ impl DockApp {
         }
 
         // Fullscreen suppression (never confuses maximized windows with fullscreen).
-        let fs = windows_track::is_foreground_fullscreen();
-        if fs != self.fullscreen_suppressed {
+        // `None` means a transient shell overlay (Alt+Tab / Task View) is active: keep prior state.
+        if let Some(fs) = windows_track::is_foreground_fullscreen()
+            && fs != self.fullscreen_suppressed
+        {
             self.fullscreen_suppressed = fs;
             if fs {
                 self.visible = false;

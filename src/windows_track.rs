@@ -366,22 +366,25 @@ pub fn is_shell_overlay_class(class: &str) -> bool {
 
 /// Detects fullscreen foreground apps (including borderless games/video) using BOTH
 /// `SHQueryUserNotificationState` and monitor-bounds comparison (never confusing maximized).
-pub fn is_foreground_fullscreen() -> bool {
+/// Returns `None` when the foreground window is a transient shell overlay (Alt+Tab, Task View,
+/// Start Menu) so the caller preserves the prior fullscreen state instead of popping up over
+/// a fullscreen app or hiding over the desktop.
+pub fn is_foreground_fullscreen() -> Option<bool> {
     let fg = unsafe { GetForegroundWindow() };
     if fg.0.is_null() {
-        return false;
+        return Some(false);
     }
     let cls = get_class_name(fg);
     if is_shell_overlay_class(&cls) {
-        return false;
+        return None;
     }
     if let Ok(state) = unsafe { SHQueryUserNotificationState() }
         && (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY)
         && is_hwnd_covering_monitor(fg)
     {
-        return true;
+        return Some(true);
     }
-    is_hwnd_covering_monitor(fg)
+    Some(is_hwnd_covering_monitor(fg))
 }
 
 fn is_hwnd_covering_monitor(hwnd: HWND) -> bool {
