@@ -1,16 +1,21 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod cache;
+mod config;
+mod drag_drop;
 mod model;
 mod raw_input;
 mod render;
+mod settings_ui;
 mod shell;
 mod tray;
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LPARAM, WPARAM};
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoUninitialize};
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -31,17 +36,23 @@ fn to_wide(s: &str) -> Vec<u16> {
 pub struct StartupFlags {
     pub start_hidden: bool,
     pub bench_startup: bool,
+    pub seed_fixture: bool,
+    pub open_settings: bool,
 }
 
 fn parse_args() -> StartupFlags {
     let mut flags = StartupFlags {
         start_hidden: false,
         bench_startup: false,
+        seed_fixture: false,
+        open_settings: false,
     };
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--hidden" => flags.start_hidden = true,
             "--bench-startup" => flags.bench_startup = true,
+            "--seed-fixture" => flags.seed_fixture = true,
+            "--settings" => flags.open_settings = true,
             _ => {}
         }
     }
@@ -74,8 +85,9 @@ fn main() {
         return;
     }
 
-    // Initialize STA COM for shell icons, ShellExecuteExW, and future OLE drag-and-drop.
-    let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    // OleInitialize implies STA COM and enables RegisterDragDrop / OLE drag-and-drop.
+    let _ = COINIT_APARTMENTTHREADED;
+    let ole_ok = unsafe { OleInitialize(None) }.is_ok();
 
     if let Ok(mut dock_app) = app::DockApp::new(wakeup_msg, flags) {
         let mut msg = MSG::default();
@@ -86,7 +98,9 @@ fn main() {
         dock_app.cleanup();
     }
 
-    if com_ok {
+    if ole_ok {
+        unsafe { OleUninitialize() };
+    } else {
         unsafe { CoUninitialize() };
     }
     let _ = unsafe { windows::Win32::Foundation::CloseHandle(mutex) };

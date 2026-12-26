@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Pixel rectangle in screen coordinates (right/bottom exclusive).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -23,13 +24,86 @@ impl RectPx {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DockEdge {
+    Top,
+    #[default]
+    Bottom,
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PinKind {
+    #[default]
+    Path,
+    PackagedApp,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PinItem {
     pub id: String,
     pub label: String,
+    #[serde(default)]
+    pub kind: PinKind,
+    #[serde(default)]
     pub target: String,
     #[serde(default)]
     pub args: String,
+    #[serde(default)]
+    pub work_dir: String,
+    #[serde(default)]
+    pub aumid: String,
+    #[serde(default)]
+    pub icon_override: String,
+}
+
+impl PinItem {
+    pub fn new_path(label: impl Into<String>, target: impl Into<String>) -> Self {
+        Self {
+            id: generate_pin_id(),
+            label: label.into(),
+            kind: PinKind::Path,
+            target: target.into(),
+            args: String::new(),
+            work_dir: String::new(),
+            aumid: String::new(),
+            icon_override: String::new(),
+        }
+    }
+
+    pub fn new_packaged_app(label: impl Into<String>, aumid: impl Into<String>) -> Self {
+        let a = aumid.into();
+        Self {
+            id: generate_pin_id(),
+            label: label.into(),
+            kind: PinKind::PackagedApp,
+            target: String::new(),
+            args: String::new(),
+            work_dir: String::new(),
+            aumid: a,
+            icon_override: String::new(),
+        }
+    }
+
+    pub fn source_key(&self) -> &str {
+        match self.kind {
+            PinKind::PackagedApp => &self.aumid,
+            PinKind::Path => &self.target,
+        }
+    }
+}
+
+pub fn generate_pin_id() -> String {
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("pin-{ns:x}-{seq}")
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -75,8 +149,6 @@ pub struct DockLayout {
 }
 
 /// Computes a bottom-edge centered dock layout clamped inside `work_area`.
-/// If `auto_hide_taskbar_bottom` is true, reserves extra clearance so the dock
-/// and its reveal strip never overlap the taskbar's reveal strip.
 pub fn compute_bottom_layout(
     pin_count: usize,
     work_area: RectPx,
@@ -95,7 +167,6 @@ pub fn compute_bottom_layout(
     let count = pin_count.max(1) as i32;
     let avail_w = (work_area.width() - shadow_pad_px * 2 - 8).max(min_icon_px);
 
-    // Shrink icons uniformly if pins exceed the available horizontal span.
     let needed_w = count * icon_px + (count - 1) * gap_px;
     if needed_w > avail_w {
         let per_icon = (avail_w - (count - 1) * gap_px) / count;
@@ -106,9 +177,9 @@ pub fn compute_bottom_layout(
     let extra_zoom_w = ((icon_px as f32) * (metrics.max_zoom - 1.0)).ceil() as i32;
     let extra_zoom_h = extra_zoom_w;
 
-    // Reserve clearance above an auto-hide bottom taskbar reveal edge (~4 DIP).
+    // Extra clearance when Windows taskbar auto-hides on the bottom edge.
     let taskbar_guard = if auto_hide_taskbar_bottom {
-        (6.0 * scale).round() as i32
+        (8.0 * scale).round() as i32
     } else {
         0
     };
@@ -159,7 +230,19 @@ pub fn compute_bottom_layout(
     }
 }
 
+/// Computes the insertion slot (0..=hit_rects.len()) for a horizontal screen coordinate `x`.
+pub fn insertion_index_for_x(hit_rects: &[RectPx], x: i32) -> usize {
+    for (i, r) in hit_rects.iter().enumerate() {
+        let mid = r.left + r.width() / 2;
+        if x < mid {
+            return i;
+        }
+    }
+    hit_rects.len()
+}
+
 /// 20-pin benchmark fixture using standard Windows 11 system apps and folders.
+#[allow(dead_code)]
 pub fn benchmark_fixture_pins() -> Vec<PinItem> {
     let sys32 = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
     let s = format!("{sys32}\\System32");
@@ -169,7 +252,6 @@ pub fn benchmark_fixture_pins() -> Vec<PinItem> {
         ("explorer", "File Explorer", "explorer.exe"),
         ("notepad", "Notepad", "notepad.exe"),
         ("calc", "Calculator", "calc.exe"),
-        ("mspaint", "Paint", "mspaint.exe"),
         ("cmd", "Command Prompt", "cmd.exe"),
         (
             "powershell",
@@ -184,11 +266,12 @@ pub fn benchmark_fixture_pins() -> Vec<PinItem> {
         ("osk", "On-Screen Keyboard", "osk.exe"),
         ("cleanmgr", "Disk Cleanup", "cleanmgr.exe"),
         ("mstsc", "Remote Desktop", "mstsc.exe"),
-        ("write", "WordPad / Write", "write.exe"),
         ("dxdiag", "DirectX Diagnostic", "dxdiag.exe"),
         ("winver", "About Windows", "winver.exe"),
         ("resmon", "Resource Monitor", "resmon.exe"),
         ("perfmon", "Performance Monitor", "perfmon.exe"),
+        ("services", "Services", "services.msc"),
+        ("devmgmt", "Device Manager", "devmgmt.msc"),
         ("downloads", "Downloads", ""),
     ];
 
@@ -209,8 +292,12 @@ pub fn benchmark_fixture_pins() -> Vec<PinItem> {
             PinItem {
                 id: (*id).to_string(),
                 label: (*label).to_string(),
+                kind: PinKind::Path,
                 target,
                 args: String::new(),
+                work_dir: String::new(),
+                aumid: String::new(),
+                icon_override: String::new(),
             }
         })
         .collect()
@@ -230,20 +317,17 @@ mod tests {
         };
         let layout = compute_bottom_layout(20, work, 120, DockMetrics::default(), false);
         assert_eq!(layout.hit_rects.len(), 20);
-        // Hit rects must be strictly non-overlapping with positive gap.
         for pair in layout.hit_rects.windows(2) {
             assert!(pair[0].right < pair[1].left, "icons must not overlap");
             let gap = pair[1].left - pair[0].right;
             assert!(gap >= 8, "gap should be positive at 125% DPI");
         }
-        // Visual rect contains every hit rect with shadow padding.
         for r in &layout.hit_rects {
             assert!(r.left >= layout.visual_rect.left);
             assert!(r.right <= layout.visual_rect.right);
             assert!(r.top >= layout.visual_rect.top);
             assert!(r.bottom <= layout.visual_rect.bottom);
         }
-        // Reveal rect stays inside work area.
         assert!(layout.reveal_rect.top >= work.top);
         assert!(layout.reveal_rect.bottom <= work.bottom);
     }
@@ -275,6 +359,27 @@ mod tests {
         let auto = compute_bottom_layout(5, work, 96, DockMetrics::default(), true);
         assert!(auto.visual_rect.bottom < normal.visual_rect.bottom);
         assert!(auto.reveal_rect.bottom < normal.reveal_rect.bottom);
+    }
+
+    #[test]
+    fn insertion_index_tracks_midpoints() {
+        let rects = vec![
+            RectPx {
+                left: 100,
+                top: 0,
+                right: 148,
+                bottom: 48,
+            },
+            RectPx {
+                left: 156,
+                top: 0,
+                right: 204,
+                bottom: 48,
+            },
+        ];
+        assert_eq!(insertion_index_for_x(&rects, 90), 0);
+        assert_eq!(insertion_index_for_x(&rects, 130), 1);
+        assert_eq!(insertion_index_for_x(&rects, 200), 2);
     }
 
     #[test]

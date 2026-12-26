@@ -1,0 +1,937 @@
+use crate::config;
+use crate::drag_drop::{DropEvent, DropTargetKind, OleDropTarget};
+use crate::model::{PinItem, PinKind};
+use crate::shell::{self, InstalledApp, to_wide};
+use std::sync::mpsc::Sender;
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, DEFAULT_GUI_FONT, GetStockObject, HBRUSH};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::{IDropTarget, RegisterDragDrop, RevokeDragDrop};
+use windows::Win32::UI::WindowsAndMessaging::{
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, ES_AUTOHSCROLL, GWLP_USERDATA, GetWindowLongPtrW, GetWindowTextLengthW,
+    GetWindowTextW, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, LBS_NOTIFY,
+    MB_ICONINFORMATION, MB_OK, MessageBoxW, RegisterClassW, SW_SHOW, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, WM_CLOSE, WM_COMMAND,
+    WM_CREATE, WM_DESTROY, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_TOOLWINDOW, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+};
+use windows::core::PCWSTR;
+
+const IDC_LIST: i32 = 2001;
+const IDC_ADD_FILE: i32 = 2002;
+const IDC_ADD_FOLDER: i32 = 2003;
+const IDC_ADD_APP: i32 = 2004;
+const IDC_EDIT_LABEL: i32 = 2010;
+const IDC_EDIT_TARGET: i32 = 2011;
+const IDC_EDIT_ARGS: i32 = 2012;
+const IDC_EDIT_WORKDIR: i32 = 2013;
+const IDC_EDIT_ICON: i32 = 2014;
+const IDC_BROWSE_ICON: i32 = 2015;
+const IDC_SAVE_PIN: i32 = 2016;
+const IDC_REMOVE_PIN: i32 = 2017;
+const IDC_MOVE_UP: i32 = 2018;
+const IDC_MOVE_DOWN: i32 = 2019;
+const IDC_UNDO: i32 = 2020;
+const IDC_LOCK: i32 = 2021;
+const IDC_OPEN_FOLDER: i32 = 2022;
+const IDC_DROP_ZONE: i32 = 2023;
+const IDC_STATUS: i32 = 2024;
+
+// App-picker popup IDs
+const IDC_APP_LIST: i32 = 2101;
+const IDC_APP_OK: i32 = 2102;
+const IDC_APP_CANCEL: i32 = 2103;
+
+pub enum SettingsCommand {
+    AddPin(PinItem),
+    UpdatePin { index: usize, pin: PinItem },
+    RemovePin(usize),
+    MovePin { from: usize, to: usize },
+    UndoRemove,
+    SetLocked(bool),
+    Closed,
+}
+
+pub struct SettingsWindow {
+    hwnd: HWND,
+    list: HWND,
+    lbl_edit: HWND,
+    tgt_edit: HWND,
+    args_edit: HWND,
+    wdir_edit: HWND,
+    icon_edit: HWND,
+    lock_chk: HWND,
+    status: HWND,
+    drop_zone: HWND,
+    _drop_target: Option<IDropTarget>,
+    pins_snapshot: Vec<PinItem>,
+    locked: bool,
+    can_undo: bool,
+    selected: Option<usize>,
+    cmd_tx: Sender<SettingsCommand>,
+    notify_hwnd: HWND,
+    notify_msg: u32,
+}
+
+impl SettingsWindow {
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(
+        pins: &[PinItem],
+        locked: bool,
+        can_undo: bool,
+        notice: Option<&str>,
+        cmd_tx: Sender<SettingsCommand>,
+        drop_tx: Sender<DropEvent>,
+        notify_hwnd: HWND,
+        notify_msg: u32,
+        drop_msg: u32,
+    ) -> Option<Box<Self>> {
+        let hinst: HINSTANCE = unsafe { GetModuleHandleW(None) }.ok()?.into();
+        let class_name = to_wide("PersonalDock.Settings");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(settings_wnd_proc),
+            hInstance: hinst,
+            hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as isize as *mut _),
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        unsafe { RegisterClassW(&wc) };
+
+        // Tool window style: keeps Settings out of taskbar and Alt+Tab while still accepting focus.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR(to_wide("Personal Dock — Settings").as_ptr()),
+                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                160,
+                120,
+                700,
+                510,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+        }
+        .ok()?;
+
+        let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
+
+        let mk_ctrl = |class: &str,
+                       text: &str,
+                       style: u32,
+                       x: i32,
+                       y: i32,
+                       w: i32,
+                       h: i32,
+                       id: i32|
+         -> HWND {
+            let ex = if class == "EDIT" || class == "LISTBOX" {
+                windows::Win32::UI::WindowsAndMessaging::WS_EX_CLIENTEDGE
+            } else {
+                Default::default()
+            };
+            let hw = unsafe {
+                CreateWindowExW(
+                    ex,
+                    PCWSTR(to_wide(class).as_ptr()),
+                    PCWSTR(to_wide(text).as_ptr()),
+                    windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(style),
+                    x,
+                    y,
+                    w,
+                    h,
+                    Some(hwnd),
+                    Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
+                        id as isize as *mut _,
+                    )),
+                    Some(hinst),
+                    None,
+                )
+            }
+            .unwrap_or_default();
+            unsafe {
+                SendMessageW(
+                    hw,
+                    WM_SETFONT,
+                    Some(WPARAM(font.0 as usize)),
+                    Some(LPARAM(1)),
+                );
+            }
+            hw
+        };
+
+        let base = (WS_CHILD | WS_VISIBLE).0;
+        let list = mk_ctrl(
+            "LISTBOX",
+            "",
+            base | WS_BORDER.0 | WS_VSCROLL.0 | WS_TABSTOP.0 | LBS_NOTIFY as u32,
+            16,
+            16,
+            245,
+            310,
+            IDC_LIST,
+        );
+
+        mk_ctrl(
+            "BUTTON",
+            "Add File...",
+            base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
+            16,
+            336,
+            78,
+            28,
+            IDC_ADD_FILE,
+        );
+        mk_ctrl(
+            "BUTTON",
+            "Add Folder...",
+            base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
+            99,
+            336,
+            80,
+            28,
+            IDC_ADD_FOLDER,
+        );
+        mk_ctrl(
+            "BUTTON",
+            "Add App...",
+            base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
+            184,
+            336,
+            77,
+            28,
+            IDC_ADD_APP,
+        );
+
+        mk_ctrl(
+            "BUTTON",
+            "Move Up",
+            base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
+            16,
+            370,
+            78,
+            26,
+            IDC_MOVE_UP,
+        );
+        mk_ctrl(
+            "BUTTON",
+            "Move Down",
+            base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
+            99,
+            370,
+            80,
+            26,
+            IDC_MOVE_DOWN,
+        );
+        mk_ctrl(
+            "BUTTON",
+            "Undo Remove",
+            base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
+            184,
+            370,
+            77,
+            26,
+            IDC_UNDO,
+        );
+
+        let drop_zone = mk_ctrl(
+            "STATIC",
+            "   Drop files, folders, or shortcuts here to pin them",
+            base | WS_BORDER.0 | 0x0200, /* SS_CENTERIMAGE */
+            16,
+            406,
+            245,
+            42,
+            IDC_DROP_ZONE,
+        );
+
+        // Right column: editor fields
+        mk_ctrl("STATIC", "Label:", base, 280, 20, 85, 20, 0);
+        let lbl_edit = mk_ctrl(
+            "EDIT",
+            "",
+            base | WS_BORDER.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
+            370,
+            16,
+            300,
+            24,
+            IDC_EDIT_LABEL,
+        );
+
+        mk_ctrl("STATIC", "Target / AUMID:", base, 280, 56, 85, 20, 0);
+        let tgt_edit = mk_ctrl(
+            "EDIT",
+            "",
+            base | WS_BORDER.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
+            370,
+            52,
+            300,
+            24,
+            IDC_EDIT_TARGET,
+        );
+
+        mk_ctrl("STATIC", "Arguments:", base, 280, 92, 85, 20, 0);
+        let args_edit = mk_ctrl(
+            "EDIT",
+            "",
+            base | WS_BORDER.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
+            370,
+            88,
+            300,
+            24,
+            IDC_EDIT_ARGS,
+        );
+
+        mk_ctrl("STATIC", "Work Dir:", base, 280, 128, 85, 20, 0);
+        let wdir_edit = mk_ctrl(
+            "EDIT",
+            "",
+            base | WS_BORDER.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
+            370,
+            124,
+            300,
+            24,
+            IDC_EDIT_WORKDIR,
+        );
+
+        mk_ctrl("STATIC", "Custom Icon:", base, 280, 164, 85, 20, 0);
+        let icon_edit = mk_ctrl(
+            "EDIT",
+            "",
+            base | WS_BORDER.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
+            370,
+            160,
+            224,
+            24,
+            IDC_EDIT_ICON,
+        );
+        mk_ctrl(
+            "BUTTON",
+            "Browse...",
+            base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
+            600,
+            159,
+            70,
+            26,
+            IDC_BROWSE_ICON,
+        );
+
+        mk_ctrl(
+            "BUTTON",
+            "Save Changes",
+            base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
+            370,
+            200,
+            110,
+            28,
+            IDC_SAVE_PIN,
+        );
+        mk_ctrl(
+            "BUTTON",
+            "Remove Pin",
+            base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
+            490,
+            200,
+            100,
+            28,
+            IDC_REMOVE_PIN,
+        );
+
+        let lock_chk = mk_ctrl(
+            "BUTTON",
+            "Lock items (blocks add, edit, reorder, remove)",
+            base | BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
+            280,
+            252,
+            350,
+            24,
+            IDC_LOCK,
+        );
+        mk_ctrl(
+            "BUTTON",
+            "Open Settings Folder",
+            base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
+            280,
+            290,
+            160,
+            28,
+            IDC_OPEN_FOLDER,
+        );
+
+        let status = mk_ctrl(
+            "STATIC",
+            notice.unwrap_or("Ready. Closing Settings does not exit the dock."),
+            base,
+            280,
+            340,
+            390,
+            100,
+            IDC_STATUS,
+        );
+
+        let dt: IDropTarget = OleDropTarget::new(
+            DropTargetKind::SettingsAddZone,
+            drop_tx,
+            notify_hwnd,
+            drop_msg,
+        )
+        .into();
+        let dt_opt = if unsafe { RegisterDragDrop(drop_zone, &dt) }.is_ok() {
+            Some(dt)
+        } else {
+            None
+        };
+
+        let mut win = Box::new(Self {
+            hwnd,
+            list,
+            lbl_edit,
+            tgt_edit,
+            args_edit,
+            wdir_edit,
+            icon_edit,
+            lock_chk,
+            status,
+            drop_zone,
+            _drop_target: dt_opt,
+            pins_snapshot: pins.to_vec(),
+            locked,
+            can_undo,
+            selected: None,
+            cmd_tx,
+            notify_hwnd,
+            notify_msg,
+        });
+
+        let ptr: *mut SettingsWindow = &mut *win;
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+        }
+
+        win.sync_state(pins, locked, can_undo);
+        Some(win)
+    }
+
+    pub fn focus(&self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+    }
+
+    pub fn select_index(&mut self, idx: usize) {
+        if idx < self.pins_snapshot.len() {
+            self.selected = Some(idx);
+            unsafe {
+                SendMessageW(self.list, LB_SETCURSEL, Some(WPARAM(idx)), Some(LPARAM(0)));
+            }
+            self.populate_fields(idx);
+        }
+    }
+
+    pub fn set_status(&self, msg: &str) {
+        unsafe {
+            let _ = SetWindowTextW(self.status, PCWSTR(to_wide(msg).as_ptr()));
+        }
+    }
+
+    pub fn sync_state(&mut self, pins: &[PinItem], locked: bool, can_undo: bool) {
+        self.pins_snapshot = pins.to_vec();
+        self.locked = locked;
+        self.can_undo = can_undo;
+
+        unsafe {
+            SendMessageW(self.list, LB_RESETCONTENT, Some(WPARAM(0)), Some(LPARAM(0)));
+            for p in &self.pins_snapshot {
+                let tag = if p.kind == PinKind::PackagedApp {
+                    "[App] "
+                } else {
+                    ""
+                };
+                let text = to_wide(&format!("{tag}{}", p.label));
+                SendMessageW(
+                    self.list,
+                    LB_ADDSTRING,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(text.as_ptr() as isize)),
+                );
+            }
+            let chk = if locked { 1usize } else { 0usize };
+            SendMessageW(
+                self.lock_chk,
+                BM_SETCHECK,
+                Some(WPARAM(chk)),
+                Some(LPARAM(0)),
+            );
+        }
+
+        if let Some(sel) = self.selected
+            && sel < self.pins_snapshot.len()
+        {
+            unsafe {
+                SendMessageW(self.list, LB_SETCURSEL, Some(WPARAM(sel)), Some(LPARAM(0)));
+            }
+            self.populate_fields(sel);
+        } else if !self.pins_snapshot.is_empty() {
+            self.select_index(0);
+        } else {
+            self.selected = None;
+            self.clear_fields();
+        }
+    }
+
+    fn populate_fields(&self, idx: usize) {
+        if let Some(p) = self.pins_snapshot.get(idx) {
+            unsafe {
+                let _ = SetWindowTextW(self.lbl_edit, PCWSTR(to_wide(&p.label).as_ptr()));
+                let src = if p.kind == PinKind::PackagedApp {
+                    &p.aumid
+                } else {
+                    &p.target
+                };
+                let _ = SetWindowTextW(self.tgt_edit, PCWSTR(to_wide(src).as_ptr()));
+                let _ = SetWindowTextW(self.args_edit, PCWSTR(to_wide(&p.args).as_ptr()));
+                let _ = SetWindowTextW(self.wdir_edit, PCWSTR(to_wide(&p.work_dir).as_ptr()));
+                let _ = SetWindowTextW(self.icon_edit, PCWSTR(to_wide(&p.icon_override).as_ptr()));
+            }
+        }
+    }
+
+    fn clear_fields(&self) {
+        unsafe {
+            let empty = to_wide("");
+            for h in [
+                self.lbl_edit,
+                self.tgt_edit,
+                self.args_edit,
+                self.wdir_edit,
+                self.icon_edit,
+            ] {
+                let _ = SetWindowTextW(h, PCWSTR(empty.as_ptr()));
+            }
+        }
+    }
+
+    fn send(&self, cmd: SettingsCommand) {
+        let _ = self.cmd_tx.send(cmd);
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                Some(self.notify_hwnd),
+                self.notify_msg,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+
+    pub fn close_and_cleanup(&mut self) {
+        if self._drop_target.take().is_some() {
+            let _ = unsafe { RevokeDragDrop(self.drop_zone) };
+        }
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.hwnd);
+            }
+            self.hwnd = HWND::default();
+        }
+    }
+}
+
+impl Drop for SettingsWindow {
+    fn drop(&mut self) {
+        self.close_and_cleanup();
+    }
+}
+
+fn get_edit_text(hwnd: HWND) -> String {
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (len + 1) as usize];
+    let got = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..got as usize])
+}
+
+unsafe extern "system" fn settings_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE {
+        return LRESULT(0);
+    }
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut SettingsWindow;
+    if !ptr.is_null() {
+        let win = unsafe { &mut *ptr };
+        match msg {
+            WM_COMMAND => {
+                let id = (wparam.0 & 0xFFFF) as i32;
+                let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+                if id == IDC_LIST && code == 1
+                /* LBN_SELCHANGE */
+                {
+                    let sel = unsafe {
+                        SendMessageW(win.list, LB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0
+                    };
+                    if sel >= 0 {
+                        win.selected = Some(sel as usize);
+                        win.populate_fields(sel as usize);
+                    }
+                    return LRESULT(0);
+                }
+
+                match id {
+                    IDC_ADD_FILE => {
+                        if win.locked {
+                            win.set_status("Dock is locked. Unlock to add items.");
+                            return LRESULT(0);
+                        }
+                        if let Some(p) = shell::pick_file(hwnd, false) {
+                            let label = config::derive_label(&p, "");
+                            win.send(SettingsCommand::AddPin(PinItem::new_path(label, p)));
+                            win.set_status("Added file/shortcut pin.");
+                        }
+                    }
+                    IDC_ADD_FOLDER => {
+                        if win.locked {
+                            win.set_status("Dock is locked. Unlock to add items.");
+                            return LRESULT(0);
+                        }
+                        if let Some(p) = shell::pick_folder(hwnd) {
+                            let label = config::derive_label(&p, "");
+                            win.send(SettingsCommand::AddPin(PinItem::new_path(label, p)));
+                            win.set_status("Added folder pin.");
+                        }
+                    }
+                    IDC_ADD_APP => {
+                        if win.locked {
+                            win.set_status("Dock is locked. Unlock to add items.");
+                            return LRESULT(0);
+                        }
+                        win.set_status("Loading installed apps on demand...");
+                        let apps = shell::enumerate_installed_apps_on_demand();
+                        if apps.is_empty() {
+                            unsafe {
+                                let _ = MessageBoxW(
+                                    Some(hwnd),
+                                    PCWSTR(
+                                        to_wide("No installed apps found in shell:AppsFolder.")
+                                            .as_ptr(),
+                                    ),
+                                    PCWSTR(to_wide("Add App").as_ptr()),
+                                    MB_OK | MB_ICONINFORMATION,
+                                );
+                            }
+                        } else if let Some(chosen) = show_app_picker_modal(hwnd, &apps) {
+                            win.send(SettingsCommand::AddPin(PinItem::new_packaged_app(
+                                chosen.label,
+                                chosen.aumid,
+                            )));
+                            win.set_status("Added packaged app pin.");
+                        } else {
+                            win.set_status("App picker cancelled.");
+                        }
+                    }
+                    IDC_BROWSE_ICON => {
+                        if let Some(p) = shell::pick_file(hwnd, true) {
+                            unsafe {
+                                let _ = SetWindowTextW(win.icon_edit, PCWSTR(to_wide(&p).as_ptr()));
+                            }
+                        }
+                    }
+                    IDC_SAVE_PIN => {
+                        if win.locked {
+                            win.set_status("Dock is locked. Unlock to edit items.");
+                            return LRESULT(0);
+                        }
+                        if let Some(idx) = win.selected
+                            && let Some(mut pin) = win.pins_snapshot.get(idx).cloned()
+                        {
+                            pin.label = get_edit_text(win.lbl_edit);
+                            let tgt = get_edit_text(win.tgt_edit);
+                            if pin.kind == PinKind::PackagedApp {
+                                pin.aumid = tgt;
+                            } else {
+                                pin.target = tgt;
+                            }
+                            pin.args = get_edit_text(win.args_edit);
+                            pin.work_dir = get_edit_text(win.wdir_edit);
+                            pin.icon_override = get_edit_text(win.icon_edit);
+                            win.send(SettingsCommand::UpdatePin { index: idx, pin });
+                            win.set_status("Saved pin changes.");
+                        }
+                    }
+                    IDC_REMOVE_PIN => {
+                        if win.locked {
+                            win.set_status("Dock is locked. Unlock to remove items.");
+                            return LRESULT(0);
+                        }
+                        if let Some(idx) = win.selected {
+                            win.send(SettingsCommand::RemovePin(idx));
+                            win.set_status("Removed pin (Undo Remove available).");
+                        }
+                    }
+                    IDC_MOVE_UP => {
+                        if win.locked {
+                            win.set_status("Dock is locked. Unlock to reorder items.");
+                            return LRESULT(0);
+                        }
+                        if let Some(idx) = win.selected
+                            && idx > 0
+                        {
+                            win.selected = Some(idx - 1);
+                            win.send(SettingsCommand::MovePin {
+                                from: idx,
+                                to: idx - 1,
+                            });
+                        }
+                    }
+                    IDC_MOVE_DOWN => {
+                        if win.locked {
+                            win.set_status("Dock is locked. Unlock to reorder items.");
+                            return LRESULT(0);
+                        }
+                        if let Some(idx) = win.selected
+                            && idx + 1 < win.pins_snapshot.len()
+                        {
+                            win.selected = Some(idx + 1);
+                            win.send(SettingsCommand::MovePin {
+                                from: idx,
+                                to: idx + 1,
+                            });
+                        }
+                    }
+                    IDC_UNDO => {
+                        if win.locked {
+                            win.set_status("Dock is locked. Unlock to undo removal.");
+                            return LRESULT(0);
+                        }
+                        if win.can_undo {
+                            win.send(SettingsCommand::UndoRemove);
+                            win.set_status("Restored last removed pin.");
+                        } else {
+                            win.set_status("Nothing to undo.");
+                        }
+                    }
+                    IDC_LOCK => {
+                        let checked = unsafe {
+                            SendMessageW(
+                                win.lock_chk,
+                                BM_GETCHECK,
+                                Some(WPARAM(0)),
+                                Some(LPARAM(0)),
+                            )
+                            .0
+                        } == 1;
+                        win.send(SettingsCommand::SetLocked(checked));
+                    }
+                    IDC_OPEN_FOLDER => {
+                        shell::open_folder(&config::settings_dir());
+                    }
+                    _ => {}
+                }
+                return LRESULT(0);
+            }
+            WM_CLOSE => {
+                win.send(SettingsCommand::Closed);
+                return LRESULT(0);
+            }
+            WM_DESTROY => {
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+    }
+    let _ = COLORREF(0);
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+struct PickerState {
+    done: bool,
+    selected: Option<usize>,
+    list: HWND,
+}
+
+fn show_app_picker_modal(owner: HWND, apps: &[InstalledApp]) -> Option<InstalledApp> {
+    let hinst: HINSTANCE = unsafe { GetModuleHandleW(None) }.ok()?.into();
+    let cls = to_wide("PersonalDock.AppPicker");
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(picker_wnd_proc),
+        hInstance: hinst,
+        hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as isize as *mut _),
+        lpszClassName: PCWSTR(cls.as_ptr()),
+        ..Default::default()
+    };
+    unsafe { RegisterClassW(&wc) };
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            PCWSTR(cls.as_ptr()),
+            PCWSTR(to_wide("Select Installed App").as_ptr()),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            240,
+            180,
+            420,
+            460,
+            Some(owner),
+            None,
+            Some(hinst),
+            None,
+        )
+    }
+    .ok()?;
+
+    let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
+    let base = (WS_CHILD | WS_VISIBLE).0;
+    let list = unsafe {
+        CreateWindowExW(
+            windows::Win32::UI::WindowsAndMessaging::WS_EX_CLIENTEDGE,
+            PCWSTR(to_wide("LISTBOX").as_ptr()),
+            PCWSTR::null(),
+            windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                base | WS_BORDER.0 | WS_VSCROLL.0 | WS_TABSTOP.0 | LBS_NOTIFY as u32,
+            ),
+            12,
+            12,
+            380,
+            360,
+            Some(hwnd),
+            Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
+                IDC_APP_LIST as isize as *mut _,
+            )),
+            Some(hinst),
+            None,
+        )
+    }
+    .ok()?;
+    let ok_btn = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            PCWSTR(to_wide("BUTTON").as_ptr()),
+            PCWSTR(to_wide("Add").as_ptr()),
+            windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
+            ),
+            222,
+            382,
+            80,
+            28,
+            Some(hwnd),
+            Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
+                IDC_APP_OK as isize as *mut _,
+            )),
+            Some(hinst),
+            None,
+        )
+    }
+    .ok()?;
+    let cancel_btn = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            PCWSTR(to_wide("BUTTON").as_ptr()),
+            PCWSTR(to_wide("Cancel").as_ptr()),
+            windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
+            ),
+            312,
+            382,
+            80,
+            28,
+            Some(hwnd),
+            Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
+                IDC_APP_CANCEL as isize as *mut _,
+            )),
+            Some(hinst),
+            None,
+        )
+    }
+    .ok()?;
+
+    unsafe {
+        for h in [list, ok_btn, cancel_btn] {
+            SendMessageW(
+                h,
+                WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(LPARAM(1)),
+            );
+        }
+        for app in apps {
+            let label = to_wide(&app.label);
+            SendMessageW(
+                list,
+                LB_ADDSTRING,
+                Some(WPARAM(0)),
+                Some(LPARAM(label.as_ptr() as isize)),
+            );
+        }
+    }
+
+    let mut state = PickerState {
+        done: false,
+        selected: None,
+        list,
+    };
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut state as *mut _ as isize);
+    }
+
+    let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+    while !state.done
+        && unsafe { windows::Win32::UI::WindowsAndMessaging::GetMessageW(&mut msg, None, 0, 0) }
+            .as_bool()
+    {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::TranslateMessage(&msg);
+            windows::Win32::UI::WindowsAndMessaging::DispatchMessageW(&msg);
+        }
+    }
+    let _ = unsafe { DestroyWindow(hwnd) };
+    state.selected.and_then(|i| apps.get(i).cloned())
+}
+
+unsafe extern "system" fn picker_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut PickerState;
+    if !ptr.is_null() {
+        let st = unsafe { &mut *ptr };
+        match msg {
+            WM_COMMAND => {
+                let id = (wparam.0 & 0xFFFF) as i32;
+                let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+                if id == IDC_APP_OK || (id == IDC_APP_LIST && code == 2/* LBN_DBLCLK */) {
+                    let sel = unsafe {
+                        SendMessageW(st.list, LB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0
+                    };
+                    if sel >= 0 {
+                        st.selected = Some(sel as usize);
+                        st.done = true;
+                    }
+                    return LRESULT(0);
+                } else if id == IDC_APP_CANCEL {
+                    st.done = true;
+                    return LRESULT(0);
+                }
+            }
+            WM_CLOSE => {
+                st.done = true;
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}

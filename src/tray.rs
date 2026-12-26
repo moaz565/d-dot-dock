@@ -7,17 +7,27 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HICON, IDI_APPLICATION, LoadIconW,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SetForegroundWindow, TPM_BOTTOMALIGN,
-    TPM_RETURNCMD, TPM_RIGHTALIGN, TrackPopupMenu,
+    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SetForegroundWindow,
+    TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TrackPopupMenu,
 };
 use windows::core::PCWSTR;
 
 pub const WM_APP_TRAY: u32 = 0x8000 + 10;
 
-pub const CMD_SHOW_HIDE: usize = 1001;
-pub const CMD_AUTO_HIDE_TOGGLE: usize = 1002;
-pub const CMD_COMPARE_SINGLE_LAYER: usize = 1003;
+pub const CMD_SETTINGS: usize = 1000;
+pub const CMD_ADD_ITEM: usize = 1001;
+pub const CMD_SHOW_HIDE: usize = 1002;
+pub const CMD_LOCK_ITEMS: usize = 1003;
+pub const CMD_AUTO_HIDE_TOGGLE: usize = 1004;
+pub const CMD_COMPARE_SINGLE_LAYER: usize = 1005;
 pub const CMD_EXIT: usize = 1099;
+
+// Pin context menu commands
+pub const PIN_CMD_OPEN: usize = 3001;
+pub const PIN_CMD_LAUNCH_AGAIN: usize = 3002;
+pub const PIN_CMD_EDIT: usize = 3003;
+pub const PIN_CMD_REMOVE: usize = 3004;
+pub const PIN_CMD_UNDO: usize = 3005;
 
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s)
@@ -43,7 +53,7 @@ impl TrayIcon {
             hIcon: unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or(HICON::default()),
             ..Default::default()
         };
-        let tip = to_wide("Personal Dock (Stage 1)");
+        let tip = to_wide("Personal Dock");
         let len = tip.len().min(nid.szTip.len());
         nid.szTip[..len].copy_from_slice(&tip[..len]);
 
@@ -70,6 +80,7 @@ impl TrayIcon {
     pub fn show_context_menu(
         &self,
         is_visible: bool,
+        locked: bool,
         auto_hide_enabled: bool,
         single_layer_compare: bool,
     ) -> usize {
@@ -77,13 +88,40 @@ impl TrayIcon {
             return 0;
         };
 
-        let show_label = to_wide(if is_visible { "Hide Dock" } else { "Show Dock" });
+        let settings_label = to_wide("Settings");
+        let add_label = to_wide("Add item...");
+        let show_label = to_wide(if is_visible { "Hide" } else { "Show" });
+        let lock_label = to_wide("Lock items");
         let auto_label = to_wide("Auto-hide (Raw Input reveal)");
-        let compare_label = to_wide("Stage 1: Single-layer click-through test");
+        let compare_label = to_wide("Single-layer click-through test");
         let exit_label = to_wide("Exit");
 
         unsafe {
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                CMD_SETTINGS,
+                PCWSTR(settings_label.as_ptr()),
+            );
+            let add_flag = if locked {
+                MF_STRING | MF_GRAYED
+            } else {
+                MF_STRING
+            };
+            let _ = AppendMenuW(hmenu, add_flag, CMD_ADD_ITEM, PCWSTR(add_label.as_ptr()));
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_SHOW_HIDE, PCWSTR(show_label.as_ptr()));
+            let lock_flag = if locked {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING | MF_UNCHECKED
+            };
+            let _ = AppendMenuW(
+                hmenu,
+                lock_flag,
+                CMD_LOCK_ITEMS,
+                PCWSTR(lock_label.as_ptr()),
+            );
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
             let auto_flag = if auto_hide_enabled {
                 MF_STRING | MF_CHECKED
             } else {
@@ -108,6 +146,61 @@ impl TrayIcon {
             );
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_EXIT, PCWSTR(exit_label.as_ptr()));
+        }
+
+        let mut pt = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut pt) };
+        let _ = unsafe { SetForegroundWindow(self.hwnd) };
+        let cmd = unsafe {
+            TrackPopupMenu(
+                hmenu,
+                TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
+                pt.x,
+                pt.y,
+                Some(0),
+                self.hwnd,
+                None,
+            )
+        };
+        let _ = unsafe { DestroyMenu(hmenu) };
+        cmd.0 as usize
+    }
+
+    pub fn show_pin_menu(&self, locked: bool, can_undo: bool) -> usize {
+        let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
+            return 0;
+        };
+
+        let open_label = to_wide("Open");
+        let again_label = to_wide("Launch again");
+        let edit_label = to_wide("Edit...");
+        let remove_label = to_wide("Remove from dock");
+        let undo_label = to_wide("Undo last removal");
+
+        unsafe {
+            let _ = AppendMenuW(hmenu, MF_STRING, PIN_CMD_OPEN, PCWSTR(open_label.as_ptr()));
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                PIN_CMD_LAUNCH_AGAIN,
+                PCWSTR(again_label.as_ptr()),
+            );
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            let edit_flag = if locked {
+                MF_STRING | MF_GRAYED
+            } else {
+                MF_STRING
+            };
+            let _ = AppendMenuW(hmenu, edit_flag, PIN_CMD_EDIT, PCWSTR(edit_label.as_ptr()));
+            let _ = AppendMenuW(
+                hmenu,
+                edit_flag,
+                PIN_CMD_REMOVE,
+                PCWSTR(remove_label.as_ptr()),
+            );
+            if can_undo && !locked {
+                let _ = AppendMenuW(hmenu, MF_STRING, PIN_CMD_UNDO, PCWSTR(undo_label.as_ptr()));
+            }
         }
 
         let mut pt = POINT::default();

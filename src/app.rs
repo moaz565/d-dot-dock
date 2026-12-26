@@ -1,59 +1,92 @@
 use crate::StartupFlags;
+use crate::cache;
+use crate::config::{self, Settings};
+use crate::drag_drop::{DropEvent, DropTargetKind, OleDropTarget};
 use crate::model::{
     DockLayout, DockMetrics, PinItem, benchmark_fixture_pins, compute_bottom_layout,
+    insertion_index_for_x,
 };
 use crate::raw_input;
 use crate::render::BgraImage;
-use crate::shell;
+use crate::settings_ui::{SettingsCommand, SettingsWindow};
+use crate::shell::{self, to_wide};
 use crate::tray::{
-    CMD_AUTO_HIDE_TOGGLE, CMD_COMPARE_SINGLE_LAYER, CMD_EXIT, CMD_SHOW_HIDE, TrayIcon, WM_APP_TRAY,
+    CMD_ADD_ITEM, CMD_AUTO_HIDE_TOGGLE, CMD_COMPARE_SINGLE_LAYER, CMD_EXIT, CMD_LOCK_ITEMS,
+    CMD_SETTINGS, CMD_SHOW_HIDE, PIN_CMD_EDIT, PIN_CMD_LAUNCH_AGAIN, PIN_CMD_OPEN, PIN_CMD_REMOVE,
+    PIN_CMD_UNDO, TrayIcon, WM_APP_TRAY,
 };
-use std::ffi::OsStr;
 use std::mem::size_of;
-use std::os::windows::ffi::OsStrExt;
-use std::ptr::{null, null_mut};
-use windows::Win32::Foundation::{COLORREF, FILETIME, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use std::path::Path;
+use std::ptr::null_mut;
+use std::sync::mpsc::{self, Receiver, Sender};
+use windows::Win32::Foundation::{
+    COLORREF, FILETIME, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
     CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HGDIOBJ,
     SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::{IDropTarget, RegisterDragDrop, RevokeDragDrop};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GWLP_USERDATA, GetCursorPos,
-    GetWindowLongPtrW, HWND_TOPMOST, KillTimer, LWA_ALPHA, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ULW_ALPHA, UpdateLayeredWindow, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_INPUT, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GWL_ID, GWLP_USERDATA,
+    GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST, KillTimer, LWA_ALPHA, MB_ICONWARNING, MB_OK,
+    MessageBoxW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA,
+    UpdateLayeredWindow, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_INPUT,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
 const TIMER_REVEAL_DWELL: usize = 1;
-const REVEAL_DWELL_MS: u32 = 250;
+const WM_APP_SETTINGS: u32 = 0x8000 + 20;
+const WM_APP_DROP: u32 = 0x8000 + 21;
 
-fn to_wide(s: &str) -> Vec<u16> {
-    OsStr::new(s)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
+const VISUAL_CLASS: &str = "PersonalDock.Visual";
+const HIT_CLASS: &str = "PersonalDock.HitTarget";
+const GAP_DROP_CLASS: &str = "PersonalDock.GapDrop";
+
+struct HitWindow {
+    hwnd: HWND,
+    _drop_target: Option<IDropTarget>,
+}
+
+struct DragReorderState {
+    source_idx: usize,
+    start_x: i32,
+    start_y: i32,
+    active: bool,
+    insert_at: usize,
+}
+
+struct RemovedUndo {
+    index: usize,
+    pin: PinItem,
 }
 
 pub struct DockApp {
+    hinstance: HINSTANCE,
     visual_hwnd: HWND,
-    hit_hwnds: Vec<HWND>,
+    hit_windows: Vec<HitWindow>,
+    gap_drop_hwnd: HWND,
+    _gap_drop_target: Option<IDropTarget>,
+    gap_drop_visible: bool,
+    ole_insert_idx: Option<usize>,
     tray: TrayIcon,
-    pins: Vec<PinItem>,
+    settings: Settings,
+    read_only_future_schema: bool,
     icons_raw: Vec<BgraImage>,
     shadow_cache: BgraImage,
-    metrics: DockMetrics,
     layout: DockLayout,
     dpi: u32,
     visible: bool,
-    auto_hide: bool,
     manual_hide: bool,
     raw_input_active: bool,
     dwell_timer_active: bool,
@@ -62,48 +95,73 @@ pub struct DockApp {
     wakeup_msg: u32,
     bench_startup: bool,
     bench_logged: bool,
+    last_removed: Option<RemovedUndo>,
+    reorder: Option<DragReorderState>,
+    settings_win: Option<Box<SettingsWindow>>,
+    cmd_tx: Sender<SettingsCommand>,
+    cmd_rx: Receiver<SettingsCommand>,
+    drop_tx: Sender<DropEvent>,
+    drop_rx: Receiver<DropEvent>,
 }
 
 impl DockApp {
     pub fn new(wakeup_msg: u32, flags: StartupFlags) -> Result<Box<Self>, ()> {
-        let hinstance = unsafe { GetModuleHandleW(None) }.map_err(|_| ())?;
-        let visual_class = to_wide("PersonalDock.Visual");
-        let hit_class = to_wide("PersonalDock.HitTarget");
+        let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None) }.map_err(|_| ())?.into();
 
         let wc_visual = WNDCLASSW {
             lpfnWndProc: Some(visual_wnd_proc),
-            hInstance: hinstance.into(),
-            lpszClassName: PCWSTR(visual_class.as_ptr()),
+            hInstance: hinstance,
+            lpszClassName: PCWSTR(to_wide(VISUAL_CLASS).as_ptr()),
             ..Default::default()
         };
         let wc_hit = WNDCLASSW {
             lpfnWndProc: Some(hit_wnd_proc),
-            hInstance: hinstance.into(),
-            lpszClassName: PCWSTR(hit_class.as_ptr()),
+            hInstance: hinstance,
+            lpszClassName: PCWSTR(to_wide(HIT_CLASS).as_ptr()),
+            ..Default::default()
+        };
+        let wc_gap = WNDCLASSW {
+            lpfnWndProc: Some(gap_drop_wnd_proc),
+            hInstance: hinstance,
+            lpszClassName: PCWSTR(to_wide(GAP_DROP_CLASS).as_ptr()),
             ..Default::default()
         };
         unsafe {
             RegisterClassW(&wc_visual);
             RegisterClassW(&wc_hit);
+            RegisterClassW(&wc_gap);
+        }
+
+        let cfg_path = config::settings_path();
+        let outcome = config::load_settings_from(&cfg_path);
+        let mut settings = outcome.settings;
+        let read_only_future_schema = outcome.read_only_future_schema;
+
+        if flags.seed_fixture && !read_only_future_schema && settings.pins.is_empty() {
+            settings.pins = benchmark_fixture_pins();
+            let _ = config::save_settings_to(&cfg_path, &settings, false);
         }
 
         let dpi = unsafe { GetDpiForSystem() }.max(96);
-        let metrics = DockMetrics::default();
-        let pins = benchmark_fixture_pins();
+        let metrics = DockMetrics {
+            icon_dip: settings.icon_dip,
+            gap_dip: settings.gap_dip,
+            max_zoom: settings.max_zoom,
+            ..Default::default()
+        };
         let work_area = shell::primary_work_area();
         let auto_tb = shell::is_auto_hide_taskbar_bottom();
-        let layout = compute_bottom_layout(pins.len(), work_area, dpi, metrics, auto_tb);
+        let layout = compute_bottom_layout(settings.pins.len(), work_area, dpi, metrics, auto_tb);
 
-        let taskbar_msg_name = to_wide("TaskbarCreated");
         let taskbar_created_msg =
-            unsafe { RegisterWindowMessageW(PCWSTR(taskbar_msg_name.as_ptr())) };
+            unsafe { RegisterWindowMessageW(PCWSTR(to_wide("TaskbarCreated").as_ptr())) };
 
-        // Load high-res shell icons (up to peak zoomed pixel size).
         let peak_px = ((layout.icon_px as f32) * metrics.max_zoom).ceil() as i32;
-        let icons_raw: Vec<BgraImage> = pins
+        let icons_raw: Vec<BgraImage> = settings
+            .pins
             .iter()
             .enumerate()
-            .map(|(i, p)| shell::load_shell_icon(&p.target, peak_px, i as u32))
+            .map(|(i, p)| shell::load_pin_icon_cached(p, peak_px, i as u32))
             .collect();
         let shadow_cache =
             BgraImage::soft_shadow(layout.icon_px as u32, layout.shadow_pad_px as u32);
@@ -113,7 +171,7 @@ impl DockApp {
         let visual_hwnd = unsafe {
             CreateWindowExW(
                 ex_visual,
-                PCWSTR(visual_class.as_ptr()),
+                PCWSTR(to_wide(VISUAL_CLASS).as_ptr()),
                 PCWSTR(to_wide("Personal Dock").as_ptr()),
                 WS_POPUP,
                 layout.visual_rect.left,
@@ -122,26 +180,71 @@ impl DockApp {
                 layout.visual_rect.height(),
                 None,
                 None,
-                Some(hinstance.into()),
+                Some(hinstance),
                 None,
             )
         }
         .map_err(|_| ())?;
 
+        // Temporary OLE gap-drop overlay window: hidden at all times except during an active drag.
+        let ex_gap = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+        let gap_drop_hwnd = unsafe {
+            CreateWindowExW(
+                ex_gap,
+                PCWSTR(to_wide(GAP_DROP_CLASS).as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                layout.visual_rect.left,
+                layout.visual_rect.top,
+                layout.visual_rect.width(),
+                layout.visual_rect.height(),
+                None,
+                None,
+                Some(hinstance),
+                None,
+            )
+        }
+        .map_err(|_| ())?;
+        unsafe {
+            let _ = SetLayeredWindowAttributes(gap_drop_hwnd, COLORREF(0), 1, LWA_ALPHA);
+        }
+
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (drop_tx, drop_rx) = mpsc::channel();
+
+        let gap_dt: IDropTarget = OleDropTarget::new(
+            DropTargetKind::GapOverlay,
+            drop_tx.clone(),
+            visual_hwnd,
+            WM_APP_DROP,
+        )
+        .into();
+        let gap_dt_opt = if unsafe { RegisterDragDrop(gap_drop_hwnd, &gap_dt) }.is_ok() {
+            Some(gap_dt)
+        } else {
+            None
+        };
+
         let tray = TrayIcon::new(visual_hwnd);
+        let auto_hide = settings.auto_hide || flags.start_hidden;
+        settings.auto_hide = auto_hide;
 
         let mut app = Box::new(Self {
+            hinstance,
             visual_hwnd,
-            hit_hwnds: Vec::with_capacity(pins.len()),
+            hit_windows: Vec::new(),
+            gap_drop_hwnd,
+            _gap_drop_target: gap_dt_opt,
+            gap_drop_visible: false,
+            ole_insert_idx: None,
             tray,
-            pins,
+            settings,
+            read_only_future_schema,
             icons_raw,
             shadow_cache,
-            metrics,
             layout,
             dpi,
             visible: !flags.start_hidden,
-            auto_hide: flags.start_hidden,
             manual_hide: false,
             raw_input_active: false,
             dwell_timer_active: false,
@@ -150,20 +253,87 @@ impl DockApp {
             wakeup_msg,
             bench_startup: flags.bench_startup,
             bench_logged: false,
+            last_removed: None,
+            reorder: None,
+            settings_win: None,
+            cmd_tx,
+            cmd_rx,
+            drop_tx,
+            drop_rx,
         });
 
         let app_ptr: *mut DockApp = &mut *app;
         unsafe {
             SetWindowLongPtrW(visual_hwnd, GWLP_USERDATA, app_ptr as isize);
+            SetWindowLongPtrW(gap_drop_hwnd, GWLP_USERDATA, app_ptr as isize);
         }
 
-        // Create tiny near-invisible hit windows strictly over each pin icon.
-        for (idx, rect) in app.layout.hit_rects.iter().enumerate() {
+        app.rebuild_hit_windows();
+        app.render_visual();
+        app.apply_visibility();
+
+        if let Some(ref notice) = outcome.notice {
+            unsafe {
+                let _ = MessageBoxW(
+                    Some(visual_hwnd),
+                    PCWSTR(to_wide(notice).as_ptr()),
+                    PCWSTR(to_wide("Personal Dock — Settings Recovery").as_ptr()),
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
+        }
+
+        // First run with no pins (or explicit --settings): open Settings with Add actions ready.
+        if (app.settings.pins.is_empty() && !flags.bench_startup) || flags.open_settings {
+            app.open_settings(None, outcome.notice.as_deref());
+        }
+
+        Ok(app)
+    }
+
+    fn metrics(&self) -> DockMetrics {
+        DockMetrics {
+            icon_dip: self.settings.icon_dip,
+            gap_dip: self.settings.gap_dip,
+            max_zoom: self.settings.max_zoom,
+            ..Default::default()
+        }
+    }
+
+    fn persist_settings(&self) {
+        let _ = config::save_settings_to(
+            &config::settings_path(),
+            &self.settings,
+            self.read_only_future_schema,
+        );
+    }
+
+    fn reload_icons(&mut self) {
+        let peak_px = ((self.layout.icon_px as f32) * self.settings.max_zoom).ceil() as i32;
+        self.icons_raw = self
+            .settings
+            .pins
+            .iter()
+            .enumerate()
+            .map(|(i, p)| shell::load_pin_icon_cached(p, peak_px, i as u32))
+            .collect();
+    }
+
+    fn rebuild_hit_windows(&mut self) {
+        for mut hw in self.hit_windows.drain(..) {
+            if hw._drop_target.take().is_some() {
+                let _ = unsafe { RevokeDragDrop(hw.hwnd) };
+            }
+            let _ = unsafe { DestroyWindow(hw.hwnd) };
+        }
+
+        let app_ptr: *mut DockApp = self;
+        for (idx, rect) in self.layout.hit_rects.iter().enumerate() {
             let ex_hit = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
-            let hit = unsafe {
+            let Ok(hit) = (unsafe {
                 CreateWindowExW(
                     ex_hit,
-                    PCWSTR(hit_class.as_ptr()),
+                    PCWSTR(to_wide(HIT_CLASS).as_ptr()),
                     PCWSTR::null(),
                     WS_POPUP,
                     rect.left,
@@ -172,28 +342,37 @@ impl DockApp {
                     rect.height(),
                     None,
                     None,
-                    Some(hinstance.into()),
+                    Some(self.hinstance),
                     None,
                 )
-            }
-            .map_err(|_| ())?;
+            }) else {
+                continue;
+            };
 
             unsafe {
-                // Alpha = 1/255: visually invisible, still hit-testable by Windows.
                 let _ = SetLayeredWindowAttributes(hit, COLORREF(0), 1, LWA_ALPHA);
                 SetWindowLongPtrW(hit, GWLP_USERDATA, app_ptr as isize);
-                SetWindowLongPtrW(
-                    hit,
-                    windows::Win32::UI::WindowsAndMessaging::GWL_ID,
-                    idx as isize,
-                );
+                SetWindowLongPtrW(hit, GWL_ID, idx as isize);
             }
-            app.hit_hwnds.push(hit);
-        }
 
-        app.render_visual();
-        app.apply_visibility();
-        Ok(app)
+            let dt: IDropTarget = OleDropTarget::new(
+                DropTargetKind::Pin(idx),
+                self.drop_tx.clone(),
+                self.visual_hwnd,
+                WM_APP_DROP,
+            )
+            .into();
+            let dt_opt = if unsafe { RegisterDragDrop(hit, &dt) }.is_ok() {
+                Some(dt)
+            } else {
+                None
+            };
+
+            self.hit_windows.push(HitWindow {
+                hwnd: hit,
+                _drop_target: dt_opt,
+            });
+        }
     }
 
     pub fn render_visual(&mut self) {
@@ -207,9 +386,22 @@ impl DockApp {
             let pad = self.layout.shadow_pad_px;
             canvas.blit_over(&self.shadow_cache, rel_x - pad, rel_y - pad);
 
-            let icon = self.icons_raw[idx]
-                .resize_bilinear(self.layout.icon_px as u32, self.layout.icon_px as u32);
-            canvas.blit_over(&icon, rel_x, rel_y);
+            if let Some(raw) = self.icons_raw.get(idx) {
+                let icon =
+                    raw.resize_bilinear(self.layout.icon_px as u32, self.layout.icon_px as u32);
+                canvas.blit_over(&icon, rel_x, rel_y);
+            }
+        }
+
+        // Draw insertion preview bar during reorder drag or incoming OLE gap drop.
+        let preview_idx = self
+            .reorder
+            .as_ref()
+            .filter(|r| r.active)
+            .map(|r| r.insert_at)
+            .or(self.ole_insert_idx);
+        if let Some(ins) = preview_idx {
+            self.draw_insertion_bar(&mut canvas, ins);
         }
 
         let hdc_screen = unsafe { windows::Win32::Graphics::Gdi::GetDC(None) };
@@ -219,7 +411,7 @@ impl DockApp {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: w as i32,
-                biHeight: -(h as i32), // top-down
+                biHeight: -(h as i32),
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -278,8 +470,68 @@ impl DockApp {
         }
     }
 
+    fn draw_insertion_bar(&self, canvas: &mut BgraImage, insert_idx: usize) {
+        let bar_x = if self.layout.hit_rects.is_empty() {
+            (canvas.width as i32) / 2
+        } else if insert_idx == 0 {
+            self.layout.hit_rects[0].left - self.layout.visual_rect.left - 5
+        } else if insert_idx >= self.layout.hit_rects.len() {
+            self.layout.hit_rects.last().unwrap().right - self.layout.visual_rect.left + 3
+        } else {
+            let prev = self.layout.hit_rects[insert_idx - 1].right;
+            let next = self.layout.hit_rects[insert_idx].left;
+            (prev + next) / 2 - self.layout.visual_rect.left
+        };
+
+        let y0 = self.layout.shadow_pad_px;
+        let y1 = (canvas.height as i32 - self.layout.shadow_pad_px).max(y0 + 1);
+        for y in y0..y1 {
+            for dx in -1..=2 {
+                let x = bar_x + dx;
+                if x < 0 || x >= canvas.width as i32 || y < 0 || y >= canvas.height as i32 {
+                    continue;
+                }
+                let idx = ((y * canvas.width as i32 + x) * 4) as usize;
+                let is_center = dx == 0 || dx == 1;
+                if is_center {
+                    // Bright white core (legible on dark and light backgrounds).
+                    canvas.pixels[idx..idx + 4].copy_from_slice(&[255, 255, 255, 240]);
+                } else {
+                    // Dark subtle outline.
+                    canvas.pixels[idx..idx + 4].copy_from_slice(&[0, 0, 0, 180]);
+                }
+            }
+        }
+    }
+
+    fn set_gap_drop_overlay(&mut self, show: bool) {
+        if self.gap_drop_visible == show {
+            return;
+        }
+        self.gap_drop_visible = show;
+        unsafe {
+            if show {
+                let _ = SetWindowPos(
+                    self.gap_drop_hwnd,
+                    Some(HWND_TOPMOST),
+                    self.layout.visual_rect.left,
+                    self.layout.visual_rect.top,
+                    self.layout.visual_rect.width(),
+                    self.layout.visual_rect.height(),
+                    SWP_NOACTIVATE,
+                );
+                let _ = ShowWindow(self.gap_drop_hwnd, SW_SHOWNOACTIVATE);
+            } else {
+                let _ = ShowWindow(self.gap_drop_hwnd, SW_HIDE);
+            }
+        }
+        if !show {
+            self.ole_insert_idx = None;
+        }
+    }
+
     fn apply_visibility(&mut self) {
-        if self.visible {
+        if self.visible && !self.settings.pins.is_empty() {
             self.cancel_dwell_timer();
             if self.raw_input_active {
                 raw_input::unregister_mouse_sink();
@@ -295,43 +547,292 @@ impl DockApp {
                     self.layout.visual_rect.height(),
                     SWP_NOACTIVATE,
                 );
-                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-                    self.visual_hwnd,
-                    SW_SHOWNOACTIVATE,
-                );
+                let _ = ShowWindow(self.visual_hwnd, SW_SHOWNOACTIVATE);
             }
-            for (idx, hit) in self.hit_hwnds.iter().enumerate() {
-                let r = self.layout.hit_rects[idx];
-                unsafe {
-                    let _ = SetWindowPos(
-                        *hit,
-                        Some(HWND_TOPMOST),
-                        r.left,
-                        r.top,
-                        r.width(),
-                        r.height(),
-                        SWP_NOACTIVATE,
-                    );
-                    let show_cmd = if self.single_layer_compare {
-                        SW_HIDE
-                    } else {
-                        SW_SHOWNOACTIVATE
-                    };
-                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(*hit, show_cmd);
+            for (idx, hw) in self.hit_windows.iter().enumerate() {
+                if let Some(r) = self.layout.hit_rects.get(idx) {
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hw.hwnd,
+                            Some(HWND_TOPMOST),
+                            r.left,
+                            r.top,
+                            r.width(),
+                            r.height(),
+                            SWP_NOACTIVATE,
+                        );
+                        let show_cmd = if self.single_layer_compare {
+                            SW_HIDE
+                        } else {
+                            SW_SHOWNOACTIVATE
+                        };
+                        let _ = ShowWindow(hw.hwnd, show_cmd);
+                    }
                 }
             }
         } else {
+            self.set_gap_drop_overlay(false);
             unsafe {
-                let _ =
-                    windows::Win32::UI::WindowsAndMessaging::ShowWindow(self.visual_hwnd, SW_HIDE);
+                let _ = ShowWindow(self.visual_hwnd, SW_HIDE);
             }
-            for hit in &self.hit_hwnds {
+            for hw in &self.hit_windows {
                 unsafe {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(*hit, SW_HIDE);
+                    let _ = ShowWindow(hw.hwnd, SW_HIDE);
                 }
             }
-            if self.auto_hide && !self.manual_hide && !self.raw_input_active {
+            if self.settings.auto_hide && !self.manual_hide && !self.raw_input_active {
                 self.raw_input_active = raw_input::register_mouse_sink(self.visual_hwnd);
+            }
+        }
+    }
+
+    fn relayout(&mut self, rebuild_hits: bool) {
+        self.dpi = unsafe { GetDpiForSystem() }.max(96);
+        let work = shell::primary_work_area();
+        let auto_tb = shell::is_auto_hide_taskbar_bottom();
+        self.layout = compute_bottom_layout(
+            self.settings.pins.len(),
+            work,
+            self.dpi,
+            self.metrics(),
+            auto_tb,
+        );
+        self.shadow_cache =
+            BgraImage::soft_shadow(self.layout.icon_px as u32, self.layout.shadow_pad_px as u32);
+        if rebuild_hits {
+            self.rebuild_hit_windows();
+        }
+        self.render_visual();
+        self.apply_visibility();
+    }
+
+    fn sync_settings_ui(&mut self) {
+        if let Some(ref mut win) = self.settings_win {
+            win.sync_state(
+                &self.settings.pins,
+                self.settings.locked,
+                self.last_removed.is_some(),
+            );
+        }
+    }
+
+    fn open_settings(&mut self, select_idx: Option<usize>, notice: Option<&str>) {
+        if let Some(ref mut win) = self.settings_win {
+            win.sync_state(
+                &self.settings.pins,
+                self.settings.locked,
+                self.last_removed.is_some(),
+            );
+            if let Some(i) = select_idx {
+                win.select_index(i);
+            }
+            win.focus();
+            return;
+        }
+        self.settings_win = SettingsWindow::open(
+            &self.settings.pins,
+            self.settings.locked,
+            self.last_removed.is_some(),
+            notice,
+            self.cmd_tx.clone(),
+            self.drop_tx.clone(),
+            self.visual_hwnd,
+            WM_APP_SETTINGS,
+            WM_APP_DROP,
+        );
+        if let (Some(i), Some(win)) = (select_idx, self.settings_win.as_mut()) {
+            win.select_index(i);
+        }
+    }
+
+    fn process_settings_commands(&mut self) {
+        while let Ok(cmd) = self.cmd_rx.try_recv() {
+            match cmd {
+                SettingsCommand::AddPin(pin) => {
+                    if !self.settings.locked {
+                        self.settings.pins.push(pin);
+                        self.persist_settings();
+                        self.reload_icons();
+                        self.visible = true;
+                        self.relayout(true);
+                        self.sync_settings_ui();
+                    }
+                }
+                SettingsCommand::UpdatePin { index, pin } => {
+                    if !self.settings.locked && index < self.settings.pins.len() {
+                        self.settings.pins[index] = pin;
+                        self.persist_settings();
+                        self.reload_icons();
+                        self.relayout(false);
+                        self.sync_settings_ui();
+                    }
+                }
+                SettingsCommand::RemovePin(index) => {
+                    if !self.settings.locked && index < self.settings.pins.len() {
+                        let pin = self.settings.pins.remove(index);
+                        self.last_removed = Some(RemovedUndo { index, pin });
+                        self.persist_settings();
+                        self.reload_icons();
+                        self.relayout(true);
+                        self.sync_settings_ui();
+                    }
+                }
+                SettingsCommand::MovePin { from, to } => {
+                    if !self.settings.locked
+                        && from < self.settings.pins.len()
+                        && to < self.settings.pins.len()
+                    {
+                        let p = self.settings.pins.remove(from);
+                        self.settings.pins.insert(to, p);
+                        self.persist_settings();
+                        self.reload_icons();
+                        self.relayout(false);
+                        self.sync_settings_ui();
+                    }
+                }
+                SettingsCommand::UndoRemove => {
+                    if !self.settings.locked
+                        && let Some(undo) = self.last_removed.take()
+                    {
+                        let idx = undo.index.min(self.settings.pins.len());
+                        self.settings.pins.insert(idx, undo.pin);
+                        self.persist_settings();
+                        self.reload_icons();
+                        self.visible = true;
+                        self.relayout(true);
+                        self.sync_settings_ui();
+                    }
+                }
+                SettingsCommand::SetLocked(locked) => {
+                    self.settings.locked = locked;
+                    self.persist_settings();
+                    self.sync_settings_ui();
+                }
+                SettingsCommand::Closed => {
+                    if let Some(mut win) = self.settings_win.take() {
+                        win.close_and_cleanup();
+                    }
+                }
+            }
+        }
+    }
+
+    fn process_drop_events(&mut self) {
+        while let Ok(evt) = self.drop_rx.try_recv() {
+            match evt {
+                DropEvent::Enter { target, x, .. } => {
+                    if let DropTargetKind::Pin(_) = target
+                        && !self.settings.locked
+                    {
+                        self.set_gap_drop_overlay(true);
+                        self.ole_insert_idx =
+                            Some(insertion_index_for_x(&self.layout.hit_rects, x));
+                        self.render_visual();
+                    }
+                }
+                DropEvent::Over { target, x, .. } => {
+                    if matches!(target, DropTargetKind::GapOverlay | DropTargetKind::Pin(_))
+                        && !self.settings.locked
+                    {
+                        let idx = insertion_index_for_x(&self.layout.hit_rects, x);
+                        if self.ole_insert_idx != Some(idx) {
+                            self.ole_insert_idx = Some(idx);
+                            self.render_visual();
+                        }
+                    }
+                }
+                DropEvent::Leave { target } => {
+                    if matches!(target, DropTargetKind::GapOverlay | DropTargetKind::Pin(_)) {
+                        self.set_gap_drop_overlay(false);
+                        self.render_visual();
+                    }
+                }
+                DropEvent::Drop {
+                    target, x, paths, ..
+                } => {
+                    self.set_gap_drop_overlay(false);
+                    match target {
+                        DropTargetKind::SettingsAddZone => {
+                            if !self.settings.locked {
+                                for p in paths {
+                                    let label = config::derive_label(&p, "");
+                                    self.settings.pins.push(PinItem::new_path(label, p));
+                                }
+                                self.persist_settings();
+                                self.reload_icons();
+                                self.visible = true;
+                                self.relayout(true);
+                                self.sync_settings_ui();
+                            }
+                        }
+                        DropTargetKind::Pin(pin_idx) => {
+                            self.handle_pin_drop(pin_idx, &paths);
+                        }
+                        DropTargetKind::GapOverlay => {
+                            // If dropped squarely over an app pin icon, handle icon replace or Open-with.
+                            if let Some(hit_idx) = self
+                                .layout
+                                .hit_rects
+                                .iter()
+                                .position(|r| x >= r.left && x < r.right)
+                            {
+                                let p0 = Path::new(&paths[0]);
+                                if cache::is_supported_icon_image(p0)
+                                    || (paths.len() == 1
+                                        && self
+                                            .settings
+                                            .pins
+                                            .get(hit_idx)
+                                            .is_some_and(shell::pin_accepts_open_with))
+                                {
+                                    self.handle_pin_drop(hit_idx, &paths);
+                                    self.render_visual();
+                                    continue;
+                                }
+                            }
+                            if !self.settings.locked {
+                                let start_ins = insertion_index_for_x(&self.layout.hit_rects, x);
+                                for (offset, p) in paths.into_iter().enumerate() {
+                                    let label = config::derive_label(&p, "");
+                                    let pos = (start_ins + offset).min(self.settings.pins.len());
+                                    self.settings.pins.insert(pos, PinItem::new_path(label, p));
+                                }
+                                self.persist_settings();
+                                self.reload_icons();
+                                self.relayout(true);
+                                self.sync_settings_ui();
+                            }
+                        }
+                    }
+                    self.render_visual();
+                }
+            }
+        }
+    }
+
+    fn handle_pin_drop(&mut self, pin_idx: usize, paths: &[String]) {
+        let Some(first) = paths.first() else {
+            return;
+        };
+        let p = Path::new(first);
+        // Dragging PNG/ICO/TIF onto a pin replaces its icon (stored as a local copy).
+        if cache::is_supported_icon_image(p) && !self.settings.locked {
+            if let Some(pin) = self.settings.pins.get_mut(pin_idx)
+                && let Ok(copy_path) = cache::store_icon_copy(p, &pin.id)
+            {
+                pin.icon_override = copy_path.to_string_lossy().into_owned();
+                self.persist_settings();
+                self.reload_icons();
+                self.sync_settings_ui();
+            }
+            return;
+        }
+        // Otherwise, open the dropped document(s) with the target app pin.
+        if let Some(pin) = self.settings.pins.get(pin_idx)
+            && shell::pin_accepts_open_with(pin)
+        {
+            for doc in paths {
+                shell::launch_pin(pin, Some(doc));
             }
         }
     }
@@ -359,19 +860,8 @@ impl DockApp {
         self.apply_visibility();
     }
 
-    fn relayout(&mut self) {
-        self.dpi = unsafe { GetDpiForSystem() }.max(96);
-        let work = shell::primary_work_area();
-        let auto_tb = shell::is_auto_hide_taskbar_bottom();
-        self.layout = compute_bottom_layout(self.pins.len(), work, self.dpi, self.metrics, auto_tb);
-        self.shadow_cache =
-            BgraImage::soft_shadow(self.layout.icon_px as u32, self.layout.shadow_pad_px as u32);
-        self.render_visual();
-        self.apply_visibility();
-    }
-
     fn handle_raw_input(&mut self) {
-        if self.visible || !self.auto_hide || self.manual_hide {
+        if self.visible || !self.settings.auto_hide || self.manual_hide {
             return;
         }
         let mut pt = POINT::default();
@@ -384,7 +874,7 @@ impl DockApp {
                     SetTimer(
                         Some(self.visual_hwnd),
                         TIMER_REVEAL_DWELL,
-                        REVEAL_DWELL_MS,
+                        self.settings.reveal_dwell_ms,
                         None,
                     )
                 };
@@ -402,15 +892,78 @@ impl DockApp {
         }
     }
 
+    fn show_tray_menu(&mut self) {
+        let cmd = self.tray.show_context_menu(
+            self.visible,
+            self.settings.locked,
+            self.settings.auto_hide,
+            self.single_layer_compare,
+        );
+        match cmd {
+            CMD_SETTINGS => self.open_settings(None, None),
+            CMD_ADD_ITEM => {
+                if !self.settings.locked
+                    && let Some(p) = shell::pick_file(self.visual_hwnd, false)
+                {
+                    let label = config::derive_label(&p, "");
+                    self.settings.pins.push(PinItem::new_path(label, p));
+                    self.persist_settings();
+                    self.reload_icons();
+                    self.visible = true;
+                    self.relayout(true);
+                    self.sync_settings_ui();
+                }
+            }
+            CMD_SHOW_HIDE => {
+                self.visible = !self.visible;
+                self.manual_hide = !self.visible;
+                self.apply_visibility();
+            }
+            CMD_LOCK_ITEMS => {
+                self.settings.locked = !self.settings.locked;
+                self.persist_settings();
+                self.sync_settings_ui();
+            }
+            CMD_AUTO_HIDE_TOGGLE => {
+                self.settings.auto_hide = !self.settings.auto_hide;
+                self.manual_hide = false;
+                self.visible = !self.settings.auto_hide;
+                self.persist_settings();
+                self.apply_visibility();
+            }
+            CMD_COMPARE_SINGLE_LAYER => {
+                self.toggle_single_layer_compare();
+            }
+            CMD_EXIT => {
+                self.cleanup();
+                unsafe { PostQuitMessage(0) };
+            }
+            _ => {}
+        }
+    }
+
     pub fn cleanup(&mut self) {
         self.cancel_dwell_timer();
+        if let Some(mut win) = self.settings_win.take() {
+            win.close_and_cleanup();
+        }
         if self.raw_input_active {
             raw_input::unregister_mouse_sink();
             self.raw_input_active = false;
         }
         self.tray.remove();
-        for hit in self.hit_hwnds.drain(..) {
-            let _ = unsafe { DestroyWindow(hit) };
+        for mut hw in self.hit_windows.drain(..) {
+            if hw._drop_target.take().is_some() {
+                let _ = unsafe { RevokeDragDrop(hw.hwnd) };
+            }
+            let _ = unsafe { DestroyWindow(hw.hwnd) };
+        }
+        if self._gap_drop_target.take().is_some() {
+            let _ = unsafe { RevokeDragDrop(self.gap_drop_hwnd) };
+        }
+        if !self.gap_drop_hwnd.0.is_null() {
+            let _ = unsafe { DestroyWindow(self.gap_drop_hwnd) };
+            self.gap_drop_hwnd = HWND(null_mut());
         }
         if !self.visual_hwnd.0.is_null() {
             let _ = unsafe { DestroyWindow(self.visual_hwnd) };
@@ -424,7 +977,7 @@ fn log_startup_timing() {
     let mut exit = FILETIME::default();
     let mut kernel = FILETIME::default();
     let mut user = FILETIME::default();
-    let ok = unsafe {
+    if unsafe {
         GetProcessTimes(
             GetCurrentProcess(),
             &mut create,
@@ -432,8 +985,9 @@ fn log_startup_timing() {
             &mut kernel,
             &mut user,
         )
-    };
-    if ok.is_err() {
+    }
+    .is_err()
+    {
         return;
     }
     let now = unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() };
@@ -465,46 +1019,23 @@ unsafe extern "system" fn visual_wnd_proc(
             app.manual_hide = false;
             app.visible = true;
             app.apply_visibility();
+            app.open_settings(None, None);
             return LRESULT(0);
         }
 
         match msg {
+            WM_APP_SETTINGS => {
+                app.process_settings_commands();
+                return LRESULT(0);
+            }
+            WM_APP_DROP => {
+                app.process_drop_events();
+                return LRESULT(0);
+            }
             WM_APP_TRAY => {
                 let evt = (lparam.0 as u32) & 0xFFFF;
-                if evt == WM_RBUTTONUP || evt == 0x007B
-                /* WM_CONTEXTMENU */
-                {
-                    let cmd = app.tray.show_context_menu(
-                        app.visible,
-                        app.auto_hide,
-                        app.single_layer_compare,
-                    );
-                    match cmd {
-                        CMD_SHOW_HIDE => {
-                            app.visible = !app.visible;
-                            app.manual_hide = !app.visible;
-                            app.apply_visibility();
-                        }
-                        CMD_AUTO_HIDE_TOGGLE => {
-                            app.auto_hide = !app.auto_hide;
-                            if app.auto_hide {
-                                app.manual_hide = false;
-                                app.visible = false;
-                            } else {
-                                app.manual_hide = false;
-                                app.visible = true;
-                            }
-                            app.apply_visibility();
-                        }
-                        CMD_COMPARE_SINGLE_LAYER => {
-                            app.toggle_single_layer_compare();
-                        }
-                        CMD_EXIT => {
-                            app.cleanup();
-                            unsafe { PostQuitMessage(0) };
-                        }
-                        _ => {}
-                    }
+                if evt == WM_RBUTTONUP || evt == 0x007B {
+                    app.show_tray_menu();
                 } else if evt == WM_LBUTTONUP {
                     app.manual_hide = false;
                     app.visible = true;
@@ -518,7 +1049,7 @@ unsafe extern "system" fn visual_wnd_proc(
             }
             WM_TIMER if wparam.0 == TIMER_REVEAL_DWELL => {
                 app.cancel_dwell_timer();
-                if !app.visible && app.auto_hide && !app.manual_hide {
+                if !app.visible && app.settings.auto_hide && !app.manual_hide {
                     let mut pt = POINT::default();
                     if unsafe { GetCursorPos(&mut pt) }.is_ok()
                         && app.layout.reveal_rect.contains(pt.x, pt.y)
@@ -530,7 +1061,7 @@ unsafe extern "system" fn visual_wnd_proc(
                 return LRESULT(0);
             }
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED => {
-                app.relayout();
+                app.relayout(false);
                 return LRESULT(0);
             }
             WM_DESTROY => {
@@ -552,43 +1083,130 @@ unsafe extern "system" fn hit_wnd_proc(
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut DockApp;
     if !ptr.is_null() {
         let app = unsafe { &mut *ptr };
-        let idx =
-            unsafe { GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWL_ID) }
-                as usize;
+        let idx = unsafe { GetWindowLongPtrW(hwnd, GWL_ID) } as usize;
 
         match msg {
+            WM_LBUTTONDOWN => {
+                let mut pt = POINT::default();
+                let _ = unsafe { GetCursorPos(&mut pt) };
+                app.reorder = Some(DragReorderState {
+                    source_idx: idx,
+                    start_x: pt.x,
+                    start_y: pt.y,
+                    active: false,
+                    insert_at: idx,
+                });
+                unsafe { SetCapture(hwnd) };
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE => {
+                if let Some(ref mut r) = app.reorder {
+                    let mut pt = POINT::default();
+                    let _ = unsafe { GetCursorPos(&mut pt) };
+                    let moved = (pt.x - r.start_x).abs() > 6 || (pt.y - r.start_y).abs() > 6;
+                    if !app.settings.locked && (r.active || moved) {
+                        r.active = true;
+                        let new_ins = insertion_index_for_x(&app.layout.hit_rects, pt.x);
+                        if r.insert_at != new_ins {
+                            r.insert_at = new_ins;
+                            app.render_visual();
+                        }
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_KEYDOWN if wparam.0 as i32 == VK_ESCAPE.0 as i32 => {
+                if app.reorder.take().is_some() {
+                    let _ = unsafe { ReleaseCapture() };
+                    app.render_visual();
+                }
+                return LRESULT(0);
+            }
             WM_LBUTTONUP => {
-                if let Some(pin) = app.pins.get(idx) {
-                    shell::launch_target(&pin.target, &pin.args);
+                let _ = unsafe { ReleaseCapture() };
+                if let Some(r) = app.reorder.take() {
+                    if r.active && !app.settings.locked {
+                        // Only reorder if released near the dock; dragging off never deletes!
+                        let mut pt = POINT::default();
+                        let _ = unsafe { GetCursorPos(&mut pt) };
+                        let pad = 64;
+                        let vr = app.layout.visual_rect;
+                        let near = pt.x >= vr.left - pad
+                            && pt.x <= vr.right + pad
+                            && pt.y >= vr.top - pad
+                            && pt.y <= vr.bottom + pad;
+                        if near && r.source_idx < app.settings.pins.len() {
+                            let mut dest = r.insert_at;
+                            if dest > r.source_idx {
+                                dest -= 1;
+                            }
+                            if dest != r.source_idx && dest < app.settings.pins.len() {
+                                let p = app.settings.pins.remove(r.source_idx);
+                                app.settings.pins.insert(dest, p);
+                                app.persist_settings();
+                                app.reload_icons();
+                                app.sync_settings_ui();
+                            }
+                        }
+                        app.render_visual();
+                    } else if let Some(pin) = app.settings.pins.get(idx) {
+                        shell::launch_pin(pin, None);
+                    }
                 }
                 return LRESULT(0);
             }
             WM_RBUTTONUP => {
-                let cmd = app.tray.show_context_menu(
-                    app.visible,
-                    app.auto_hide,
-                    app.single_layer_compare,
-                );
-                if cmd == CMD_EXIT {
-                    app.cleanup();
-                    unsafe { PostQuitMessage(0) };
-                } else if cmd == CMD_SHOW_HIDE {
-                    app.visible = !app.visible;
-                    app.manual_hide = !app.visible;
-                    app.apply_visibility();
-                } else if cmd == CMD_AUTO_HIDE_TOGGLE {
-                    app.auto_hide = !app.auto_hide;
-                    app.visible = !app.auto_hide;
-                    app.manual_hide = false;
-                    app.apply_visibility();
-                } else if cmd == CMD_COMPARE_SINGLE_LAYER {
-                    app.toggle_single_layer_compare();
+                let cmd = app
+                    .tray
+                    .show_pin_menu(app.settings.locked, app.last_removed.is_some());
+                match cmd {
+                    PIN_CMD_OPEN | PIN_CMD_LAUNCH_AGAIN => {
+                        if let Some(pin) = app.settings.pins.get(idx) {
+                            shell::launch_pin(pin, None);
+                        }
+                    }
+                    PIN_CMD_EDIT => {
+                        if !app.settings.locked {
+                            app.open_settings(Some(idx), None);
+                        }
+                    }
+                    PIN_CMD_REMOVE => {
+                        if !app.settings.locked && idx < app.settings.pins.len() {
+                            let pin = app.settings.pins.remove(idx);
+                            app.last_removed = Some(RemovedUndo { index: idx, pin });
+                            app.persist_settings();
+                            app.reload_icons();
+                            app.relayout(true);
+                            app.sync_settings_ui();
+                        }
+                    }
+                    PIN_CMD_UNDO => {
+                        if !app.settings.locked
+                            && let Some(undo) = app.last_removed.take()
+                        {
+                            let ins = undo.index.min(app.settings.pins.len());
+                            app.settings.pins.insert(ins, undo.pin);
+                            app.persist_settings();
+                            app.reload_icons();
+                            app.relayout(true);
+                            app.sync_settings_ui();
+                        }
+                    }
+                    _ => {}
                 }
                 return LRESULT(0);
             }
             _ => {}
         }
     }
-    let _ = null::<u8>();
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+unsafe extern "system" fn gap_drop_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
