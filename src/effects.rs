@@ -49,6 +49,36 @@ impl EffectsState {
         }
     }
 
+    /// Sets continuous cursor position in icon-index units (e.g. 1.35 between icon 1 and 2)
+    /// for silky-smooth raised-cosine wave magnification with zero snapping.
+    pub fn set_hover_continuous(
+        &mut self,
+        hovered_idx: Option<usize>,
+        cursor_u: Option<f32>,
+        hover_effect: HoverEffect,
+        max_zoom: f32,
+        reduced_motion: bool,
+    ) {
+        self.hovered = hovered_idx;
+        let radius = 2.2f32;
+        for (i, item) in self.items.iter_mut().enumerate() {
+            item.target_scale = if reduced_motion || hover_effect != HoverEffect::Magnify {
+                1.0
+            } else if let Some(u) = cursor_u {
+                let dist = (i as f32 - u).abs();
+                if dist < radius {
+                    let w = 0.5 * (1.0 + (std::f32::consts::PI * dist / radius).cos());
+                    1.0 + (max_zoom - 1.0) * w
+                } else {
+                    1.0
+                }
+            } else {
+                1.0
+            };
+        }
+    }
+
+    #[cfg(test)]
     pub fn set_hover(
         &mut self,
         hovered: Option<usize>,
@@ -56,23 +86,13 @@ impl EffectsState {
         max_zoom: f32,
         reduced_motion: bool,
     ) {
-        self.hovered = hovered;
-        for (i, item) in self.items.iter_mut().enumerate() {
-            item.target_scale = if reduced_motion || hover_effect != HoverEffect::Magnify {
-                1.0
-            } else if let Some(h) = hovered {
-                let dist = (i as isize - h as isize).unsigned_abs();
-                match dist {
-                    0 => max_zoom,
-                    1 => 1.0 + (max_zoom - 1.0) * 0.62,
-                    2 => 1.0 + (max_zoom - 1.0) * 0.26,
-                    3 => 1.0 + (max_zoom - 1.0) * 0.08,
-                    _ => 1.0,
-                }
-            } else {
-                1.0
-            };
-        }
+        self.set_hover_continuous(
+            hovered,
+            hovered.map(|h| h as f32),
+            hover_effect,
+            max_zoom,
+            reduced_motion,
+        );
     }
 
     pub fn trigger_click_bounce(&mut self, idx: usize, effect: ClickEffect, reduced_motion: bool) {

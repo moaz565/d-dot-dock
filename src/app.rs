@@ -622,23 +622,17 @@ impl DockApp {
             transforms.push((t, draw_sz));
         }
 
-        // Spread neighbors outward from the hovered icon (or center if none) so magnified icons never overlap.
-        let mut spread_offsets = vec![0i32; n];
-        if n > 1 && grows.iter().any(|&g| g > 0) {
-            let anchor = self.effects.hovered.unwrap_or(n / 2).min(n - 1);
-            let anchor_half = grows[anchor] / 2;
-            let mut acc_right = anchor_half;
-            for i in (anchor + 1)..n {
-                let g = grows[i];
-                spread_offsets[i] = acc_right + g / 2;
-                acc_right += g;
-            }
-            let mut acc_left = anchor_half;
-            for i in (0..anchor).rev() {
-                let g = grows[i];
-                spread_offsets[i] = -(acc_left + g / 2);
-                acc_left += g;
-            }
+        // Sequential centered spreading: lay out icons with smooth cumulative growth
+        // so there is NEVER a discrete anchor jump when moving between icons.
+        let total_grow: i32 = grows.iter().sum();
+        let mut acc_grow = 0i32;
+        let mut spread_offsets = Vec::with_capacity(n);
+        for &g in &grows {
+            // Offset of this icon's center relative to its rest position:
+            // starts at -total_grow/2 + acc_grow + g/2
+            let offset = -total_grow / 2 + acc_grow + g / 2;
+            spread_offsets.push(offset);
+            acc_grow += g;
         }
 
         for (idx, hit) in self.layout.hit_rects.iter().enumerate() {
@@ -973,7 +967,7 @@ impl DockApp {
         }
     }
 
-    fn set_hover(&mut self, idx: Option<usize>) {
+    fn set_hover(&mut self, idx: Option<usize>, cursor_pt: Option<POINT>) {
         // Freeze magnification during incoming OLE drags so targets don't move.
         if self.gap_drop_visible {
             return;
@@ -982,32 +976,50 @@ impl DockApp {
             let _ = unsafe { KillTimer(Some(self.visual_hwnd), TIMER_HOVER_LEAVE) };
             self.hover_leave_timer_active = false;
         }
-        if self.effects.hovered == idx {
-            return;
-        }
-        self.effects.set_hover(
+
+        let cursor_u = cursor_pt.and_then(|pt| {
+            let first = self.layout.hit_rects.first()?;
+            let pitch = (self.layout.icon_px + self.layout.gap_px).max(1) as f32;
+            let first_center = if self.layout.edge.is_horizontal() {
+                first.left as f32 + first.width() as f32 * 0.5
+            } else {
+                first.top as f32 + first.height() as f32 * 0.5
+            };
+            let pos = if self.layout.edge.is_horizontal() {
+                pt.x as f32
+            } else {
+                pt.y as f32
+            };
+            Some((pos - first_center) / pitch)
+        });
+
+        let prev_hovered = self.effects.hovered;
+        self.effects.set_hover_continuous(
             idx,
+            cursor_u.or(idx.map(|i| i as f32)),
             self.settings.hover_effect,
             self.settings.max_zoom,
             self.reduced_motion,
         );
         self.start_animation();
 
-        if let Some(i) = idx {
-            self.tooltip_pending_idx = Some(i);
-            if !self.tooltip_timer_active {
-                let id = unsafe {
-                    SetTimer(
-                        Some(self.visual_hwnd),
-                        TIMER_TOOLTIP_DELAY,
-                        TOOLTIP_DELAY_MS,
-                        None,
-                    )
-                };
-                self.tooltip_timer_active = id != 0;
+        if prev_hovered != idx {
+            if let Some(i) = idx {
+                self.tooltip_pending_idx = Some(i);
+                if !self.tooltip_timer_active {
+                    let id = unsafe {
+                        SetTimer(
+                            Some(self.visual_hwnd),
+                            TIMER_TOOLTIP_DELAY,
+                            TOOLTIP_DELAY_MS,
+                            None,
+                        )
+                    };
+                    self.tooltip_timer_active = id != 0;
+                }
+            } else {
+                self.cancel_tooltip();
             }
-        } else {
-            self.cancel_tooltip();
         }
     }
 
@@ -1743,11 +1755,11 @@ unsafe extern "system" fn visual_wnd_proc(
                         .iter()
                         .position(|r| r.contains(pt.x, pt.y));
                     if let Some(i) = on_any_hit {
-                        app.set_hover(Some(i));
+                        app.set_hover(Some(i), Some(pt));
                         return LRESULT(0);
                     }
                 }
-                app.set_hover(None);
+                app.set_hover(None, None);
                 return LRESULT(0);
             }
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED => {
@@ -1802,9 +1814,9 @@ unsafe extern "system" fn hit_wnd_proc(
                     let _ = TrackMouseEvent(&mut tme);
                 }
 
+                let mut pt = POINT::default();
+                let _ = unsafe { GetCursorPos(&mut pt) };
                 if let Some(ref mut r) = app.reorder {
-                    let mut pt = POINT::default();
-                    let _ = unsafe { GetCursorPos(&mut pt) };
                     let moved = (pt.x - r.start_x).abs() > 6 || (pt.y - r.start_y).abs() > 6;
                     if !app.settings.locked && (r.active || moved) {
                         r.active = true;
@@ -1820,7 +1832,7 @@ unsafe extern "system" fn hit_wnd_proc(
                         }
                     }
                 } else {
-                    app.set_hover(Some(idx));
+                    app.set_hover(Some(idx), Some(pt));
                 }
                 return LRESULT(0);
             }
