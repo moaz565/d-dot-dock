@@ -65,6 +65,7 @@ impl TooltipWindow {
         Some(tip)
     }
 
+    #[allow(dead_code)]
     pub fn show_for(&mut self, label: &str, icon_rect: RectPx, edge: DockEdge, work: RectPx) {
         if label.is_empty() {
             self.hide();

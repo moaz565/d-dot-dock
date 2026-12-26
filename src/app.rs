@@ -59,6 +59,7 @@ const TIMER_REVEAL_DWELL: usize = 1;
 const TIMER_TOOLTIP_DELAY: usize = 2;
 const TIMER_WIN_COALESCE: usize = 3;
 const TIMER_HOVER_LEAVE: usize = 4;
+#[allow(dead_code)]
 const TOOLTIP_DELAY_MS: u32 = 420;
 const WIN_COALESCE_MS: u32 = 120;
 const HOVER_LEAVE_GRACE_MS: u32 = 70;
@@ -1079,25 +1080,7 @@ impl DockApp {
             self.reduced_motion,
         );
         self.start_animation();
-
-        if prev_hovered != idx {
-            if let Some(i) = idx {
-                self.tooltip_pending_idx = Some(i);
-                if !self.tooltip_timer_active {
-                    let id = unsafe {
-                        SetTimer(
-                            Some(self.visual_hwnd),
-                            TIMER_TOOLTIP_DELAY,
-                            TOOLTIP_DELAY_MS,
-                            None,
-                        )
-                    };
-                    self.tooltip_timer_active = id != 0;
-                }
-            } else {
-                self.cancel_tooltip();
-            }
-        }
+        let _ = prev_hovered;
     }
 
     fn cancel_tooltip(&mut self) {
@@ -1817,19 +1800,6 @@ unsafe extern "system" fn visual_wnd_proc(
             WM_TIMER if wparam.0 == TIMER_TOOLTIP_DELAY => {
                 let _ = unsafe { KillTimer(Some(app.visual_hwnd), TIMER_TOOLTIP_DELAY) };
                 app.tooltip_timer_active = false;
-                if let Some(idx) = app.tooltip_pending_idx
-                    && let (Some(pin), Some(rect)) =
-                        (app.settings.pins.get(idx), app.layout.hit_rects.get(idx))
-                    && !pin.is_separator()
-                    && let Some(ref mut tip) = app.tooltip
-                {
-                    tip.show_for(
-                        &pin.label,
-                        *rect,
-                        app.layout.edge,
-                        shell::primary_work_area(),
-                    );
-                }
                 return LRESULT(0);
             }
             WM_TIMER if wparam.0 == TIMER_HOVER_LEAVE => {
