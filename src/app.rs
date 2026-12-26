@@ -44,9 +44,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GWLP_USERDATA, GetCursorPos,
-    GetWindowLongPtrW, HWND_TOPMOST, KillTimer, LWA_ALPHA, MB_ICONWARNING, MB_OK, MessageBoxW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, KillTimer, LWA_ALPHA, LoadCursorW, MB_ICONWARNING,
+    MB_OK, MessageBoxW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA,
     UpdateLayeredWindow, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY,
     WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP,
@@ -61,7 +61,7 @@ const TIMER_WIN_COALESCE: usize = 3;
 const TIMER_HOVER_LEAVE: usize = 4;
 const TOOLTIP_DELAY_MS: u32 = 420;
 const WIN_COALESCE_MS: u32 = 120;
-const HOVER_LEAVE_GRACE_MS: u32 = 45;
+const HOVER_LEAVE_GRACE_MS: u32 = 70;
 
 const WM_APP_SETTINGS: u32 = 0x8000 + 20;
 const WM_APP_DROP: u32 = 0x8000 + 21;
@@ -239,27 +239,32 @@ impl DockApp {
     pub fn new(wakeup_msg: u32, flags: StartupFlags) -> Result<Box<Self>, ()> {
         let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None) }.map_err(|_| ())?.into();
 
+        let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
         let wc_visual = WNDCLASSW {
             lpfnWndProc: Some(visual_wnd_proc),
             hInstance: hinstance,
+            hCursor: arrow,
             lpszClassName: PCWSTR(to_wide(VISUAL_CLASS).as_ptr()),
             ..Default::default()
         };
         let wc_hit = WNDCLASSW {
             lpfnWndProc: Some(hit_wnd_proc),
             hInstance: hinstance,
+            hCursor: arrow,
             lpszClassName: PCWSTR(to_wide(HIT_CLASS).as_ptr()),
             ..Default::default()
         };
         let wc_gap = WNDCLASSW {
             lpfnWndProc: Some(gap_drop_wnd_proc),
             hInstance: hinstance,
+            hCursor: arrow,
             lpszClassName: PCWSTR(to_wide(GAP_DROP_CLASS).as_ptr()),
             ..Default::default()
         };
         let wc_ovf = WNDCLASSW {
             lpfnWndProc: Some(overflow_wnd_proc),
             hInstance: hinstance,
+            hCursor: arrow,
             lpszClassName: PCWSTR(to_wide(OVERFLOW_CLASS).as_ptr()),
             ..Default::default()
         };
@@ -1748,7 +1753,7 @@ unsafe extern "system" fn visual_wnd_proc(
                 let _ = unsafe { KillTimer(Some(app.visual_hwnd), TIMER_HOVER_LEAVE) };
                 app.hover_leave_timer_active = false;
                 let mut pt = POINT::default();
-                if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                if unsafe { GetCursorPos(&mut pt) }.is_ok() && !app.layout.hit_rects.is_empty() {
                     let on_any_hit = app
                         .layout
                         .hit_rects
@@ -1756,6 +1761,36 @@ unsafe extern "system" fn visual_wnd_proc(
                         .position(|r| r.contains(pt.x, pt.y));
                     if let Some(i) = on_any_hit {
                         app.set_hover(Some(i), Some(pt));
+                        return LRESULT(0);
+                    }
+                    // Keep wave active while crossing gaps between icons (never blocks clicks!).
+                    let left = app.layout.hit_rects.first().unwrap().left;
+                    let top = app.layout.hit_rects.first().unwrap().top;
+                    let right = app.layout.hit_rects.last().unwrap().right;
+                    let bottom = app.layout.hit_rects.last().unwrap().bottom;
+                    let in_strip = pt.x >= left && pt.x < right && pt.y >= top && pt.y < bottom;
+                    if in_strip {
+                        let nearest = app
+                            .layout
+                            .hit_rects
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, r)| {
+                                let cx = r.left + r.width() / 2;
+                                let cy = r.top + r.height() / 2;
+                                (pt.x - cx).abs() + (pt.y - cy).abs()
+                            })
+                            .map(|(i, _)| i);
+                        app.set_hover(nearest, Some(pt));
+                        let id = unsafe {
+                            SetTimer(
+                                Some(app.visual_hwnd),
+                                TIMER_HOVER_LEAVE,
+                                HOVER_LEAVE_GRACE_MS,
+                                None,
+                            )
+                        };
+                        app.hover_leave_timer_active = id != 0;
                         return LRESULT(0);
                     }
                 }
