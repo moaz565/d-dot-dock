@@ -212,7 +212,7 @@ impl Default for DockMetrics {
             min_icon_dip: 28.0,
             max_zoom: 1.4,
             shadow_pad_dip: 14.0,
-            edge_margin_dip: 6.0,
+            edge_margin_dip: 0.0,
             reveal_strip_dip: 4.0,
         }
     }
@@ -305,9 +305,13 @@ pub fn compute_layout(
     } else {
         0
     };
+    // Reserve just enough space on the docked edge for the running indicator dot (drawn at
+    // -6px with radius ~4px) so the dock sits snugly against the edge by default while the
+    // user-configurable `edge_margin_dip` controls any additional clearance.
+    let dot_pad_px = (10.0 * scale).round() as i32;
 
     let visual_main = (content_main + extra_spread_main + shadow_pad_px * 2).min(span_avail);
-    let visual_cross = (icon_px + extra_cross + shadow_pad_px * 2).min(cross_avail);
+    let visual_cross = (icon_px + extra_cross + shadow_pad_px + dot_pad_px).min(cross_avail);
 
     let (visual_rect, icons_start_main, icons_cross_pos, reveal_rect) = match metrics.edge {
         DockEdge::Bottom => {
@@ -316,7 +320,7 @@ pub fn compute_layout(
             let vb = (work_area.bottom - edge_margin_px - taskbar_guard).min(work_area.bottom);
             let vt = (vb - visual_cross).max(work_area.top);
             let start = cx - content_main / 2;
-            let top = vb - shadow_pad_px - icon_px;
+            let top = vb - dot_pad_px - icon_px;
             let rb = work_area.bottom - taskbar_guard;
             let rt = (rb - reveal_strip_px).max(work_area.top);
             (
@@ -342,7 +346,7 @@ pub fn compute_layout(
             let vt = (work_area.top + edge_margin_px + taskbar_guard).max(work_area.top);
             let vb = (vt + visual_cross).min(work_area.bottom);
             let start = cx - content_main / 2;
-            let top = vt + shadow_pad_px;
+            let top = vt + dot_pad_px;
             let rt = work_area.top + taskbar_guard;
             let rb = (rt + reveal_strip_px).min(work_area.bottom);
             (
@@ -368,7 +372,7 @@ pub fn compute_layout(
             let vl = (work_area.left + edge_margin_px + taskbar_guard).max(work_area.left);
             let vr = (vl + visual_cross).min(work_area.right);
             let start = cy - content_main / 2;
-            let left = vl + shadow_pad_px;
+            let left = vl + dot_pad_px;
             let rl = work_area.left + taskbar_guard;
             let rr = (rl + reveal_strip_px).min(work_area.right);
             (
@@ -394,7 +398,7 @@ pub fn compute_layout(
             let vr = (work_area.right - edge_margin_px - taskbar_guard).min(work_area.right);
             let vl = (vr - visual_cross).max(work_area.left);
             let start = cy - content_main / 2;
-            let left = vr - shadow_pad_px - icon_px;
+            let left = vr - dot_pad_px - icon_px;
             let rr = work_area.right - taskbar_guard;
             let rl = (rr - reveal_strip_px).max(work_area.left);
             (
@@ -487,6 +491,32 @@ pub fn insertion_index_for_point(hit_rects: &[RectPx], edge: DockEdge, x: i32, y
         }
     }
     hit_rects.len()
+}
+
+/// Converts a raw insertion slot (`0..=len`) into the final vector index after removing
+/// `source_idx`, so dragging a pin forward accounts for the removed element shifting left.
+pub fn reorder_dest_index(source_idx: usize, insert_idx: usize) -> usize {
+    if insert_idx > source_idx {
+        insert_idx - 1
+    } else {
+        insert_idx
+    }
+}
+
+/// Returns `true` when `(x, y)` sits inside the middle 50% of `r` along the dock axis.
+/// Used to distinguish an "Open with" / custom-icon drop on an app from an insertion drop
+/// near the outer edges or gaps between icons.
+pub fn is_center_drop_zone(r: RectPx, edge: DockEdge, x: i32, y: i32) -> bool {
+    if !r.contains(x, y) {
+        return false;
+    }
+    if edge.is_horizontal() {
+        let margin = r.width() / 4;
+        x >= r.left + margin && x < r.right - margin
+    } else {
+        let margin = r.height() / 4;
+        y >= r.top + margin && y < r.bottom - margin
+    }
 }
 
 /// Clean 5-pin starter set for everyday testing (all 4 edges stay compact).
@@ -817,5 +847,24 @@ mod tests {
             insertion_index_for_point(&v_rects, DockEdge::Left, 20, 200),
             2
         );
+    }
+
+    #[test]
+    fn center_drop_zone_and_reorder_dest_index() {
+        let r = RectPx {
+            left: 100,
+            top: 0,
+            right: 148,
+            bottom: 48,
+        };
+        assert!(!is_center_drop_zone(r, DockEdge::Bottom, 105, 24));
+        assert!(is_center_drop_zone(r, DockEdge::Bottom, 124, 24));
+        assert!(!is_center_drop_zone(r, DockEdge::Bottom, 144, 24));
+        assert!(!is_center_drop_zone(r, DockEdge::Bottom, 124, 60));
+
+        assert_eq!(reorder_dest_index(0, 0), 0);
+        assert_eq!(reorder_dest_index(0, 1), 0);
+        assert_eq!(reorder_dest_index(0, 3), 2);
+        assert_eq!(reorder_dest_index(3, 1), 1);
     }
 }

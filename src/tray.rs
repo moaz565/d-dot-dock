@@ -236,9 +236,11 @@ impl TrayIcon {
                 MF_STRING
             };
             let _ = AppendMenuW(hmenu, edit_flag, PIN_CMD_EDIT, PCWSTR(edit_label.as_ptr()));
+            // Right-click "Remove from dock" stays enabled even when the dock is locked
+            // (Lock only blocks adding, reordering, and dragging icons out).
             let _ = AppendMenuW(
                 hmenu,
-                edit_flag,
+                MF_STRING,
                 PIN_CMD_REMOVE,
                 PCWSTR(remove_label.as_ptr()),
             );

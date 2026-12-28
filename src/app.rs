@@ -1,12 +1,12 @@
 use crate::StartupFlags;
 use crate::cache;
 use crate::config::{self, Settings};
-use crate::drag_drop::{DropEvent, DropTargetKind, OleDropTarget};
+use crate::drag_drop::{DropEvent, DropPayloadKind, DropTargetKind, OleDropTarget};
 use crate::effects::EffectsState;
 use crate::hotkey::{GlobalHotkey, HOTKEY_ID_TOGGLE};
 use crate::model::{
     DockEdge, DockLayout, DockMetrics, PinItem, VisibilityMode, benchmark_fixture_pins,
-    compute_layout, insertion_index_for_point,
+    compute_layout, insertion_index_for_point, is_center_drop_zone, reorder_dest_index,
 };
 use crate::pacer::FramePacer;
 use crate::raw_input;
@@ -40,7 +40,8 @@ use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GWLP_USERDATA, GetCursorPos,
@@ -48,10 +49,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MB_OK, MessageBoxW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA,
-    UpdateLayeredWindow, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY,
-    WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WindowFromPoint,
+    UpdateLayeredWindow, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_HOTKEY, WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
+    WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WindowFromPoint,
 };
 use windows::core::PCWSTR;
 
@@ -59,10 +61,13 @@ const TIMER_REVEAL_DWELL: usize = 1;
 const TIMER_TOOLTIP_DELAY: usize = 2;
 const TIMER_WIN_COALESCE: usize = 3;
 const TIMER_HOVER_LEAVE: usize = 4;
+const TIMER_OLE_WATCHDOG: usize = 5;
 #[allow(dead_code)]
 const TOOLTIP_DELAY_MS: u32 = 420;
 const WIN_COALESCE_MS: u32 = 120;
 const HOVER_LEAVE_GRACE_MS: u32 = 70;
+const OLE_WATCHDOG_MS: u32 = 100;
+const MK_LBUTTON_FLAG: usize = 0x0001;
 
 const WM_APP_SETTINGS: u32 = 0x8000 + 20;
 const WM_APP_DROP: u32 = 0x8000 + 21;
@@ -73,6 +78,7 @@ const VISUAL_CLASS: &str = "PersonalDock.Visual";
 const HIT_CLASS: &str = "PersonalDock.HitTarget";
 const GAP_DROP_CLASS: &str = "PersonalDock.GapDrop";
 const OVERFLOW_CLASS: &str = "PersonalDock.Overflow";
+const DRAG_GHOST_CLASS: &str = "PersonalDock.DragGhost";
 
 struct HitContext {
     app: *mut DockApp,
@@ -178,7 +184,16 @@ struct DragReorderState {
     start_x: i32,
     start_y: i32,
     active: bool,
-    insert_at: usize,
+    /// Current insertion slot (`0..=hit_rects.len()`) when cursor is inside the drop zone;
+    /// `None` when dragged far away so the preview bar hides cleanly.
+    insert_at: Option<usize>,
+}
+
+enum OleDropAction {
+    None,
+    Insert(usize),
+    IconOverride(usize),
+    OpenWith(usize),
 }
 
 struct RemovedUndo {
@@ -192,8 +207,15 @@ pub struct DockApp {
     hit_windows: Vec<HitWindow>,
     overflow_hwnd: HWND,
     gap_drop_hwnd: HWND,
+    drag_ghost_hwnd: HWND,
+    drag_ghost_size: i32,
+    drag_ghost_visible: bool,
+    drag_ghost_surface: CachedSurface,
     _gap_drop_target: Option<IDropTarget>,
     gap_drop_visible: bool,
+    ole_drag_active: bool,
+    ole_payload: DropPayloadKind,
+    ole_watchdog_active: bool,
     ole_insert_idx: Option<usize>,
     tray: TrayIcon,
     tooltip: Option<Box<TooltipWindow>>,
@@ -259,6 +281,7 @@ impl DockApp {
         let hit_class_w = to_wide(HIT_CLASS);
         let gap_class_w = to_wide(GAP_DROP_CLASS);
         let ovf_class_w = to_wide(OVERFLOW_CLASS);
+        let ghost_class_w = to_wide(DRAG_GHOST_CLASS);
 
         let wc_visual = WNDCLASSW {
             lpfnWndProc: Some(visual_wnd_proc),
@@ -288,10 +311,18 @@ impl DockApp {
             lpszClassName: PCWSTR(ovf_class_w.as_ptr()),
             ..Default::default()
         };
+        let wc_ghost = WNDCLASSW {
+            lpfnWndProc: Some(drag_ghost_wnd_proc),
+            hInstance: hinstance,
+            hCursor: arrow,
+            lpszClassName: PCWSTR(ghost_class_w.as_ptr()),
+            ..Default::default()
+        };
         register_class(&wc_visual, VISUAL_CLASS)?;
         register_class(&wc_hit, HIT_CLASS)?;
         register_class(&wc_gap, GAP_DROP_CLASS)?;
         register_class(&wc_ovf, OVERFLOW_CLASS)?;
+        register_class(&wc_ghost, DRAG_GHOST_CLASS)?;
 
         let cfg_path = config::settings_path();
         let outcome = config::load_settings_from(&cfg_path);
@@ -309,6 +340,7 @@ impl DockApp {
             edge: settings.edge,
             icon_dip: settings.icon_dip,
             gap_dip: settings.gap_dip,
+            edge_margin_dip: settings.edge_margin_dip,
             max_zoom: settings.max_zoom,
             ..Default::default()
         };
@@ -334,8 +366,10 @@ impl DockApp {
         let shadow_cache =
             BgraImage::soft_shadow(layout.icon_px as u32, layout.shadow_pad_px as u32);
 
-        let ex_visual =
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+        // Non-topmost so normal app windows (Discord, browsers, etc.) naturally cover the dock;
+        // it sits right above the Desktop wallpaper and reappears when windows move away.
+        let ex_visual = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let ex_ghost = ex_visual | WS_EX_TOPMOST;
         let visual_title_w = to_wide("Personal Dock");
         let visual_hwnd = unsafe {
             CreateWindowExW(
@@ -355,7 +389,7 @@ impl DockApp {
         }
         .map_err(|e| format!("CreateWindowExW({VISUAL_CLASS}) failed: {e}"))?;
 
-        let ex_hit = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+        let ex_hit = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         let gap_drop_hwnd = unsafe {
             CreateWindowExW(
                 ex_hit,
@@ -394,6 +428,24 @@ impl DockApp {
             let _ = SetLayeredWindowAttributes(gap_drop_hwnd, COLORREF(0), 1, LWA_ALPHA);
             let _ = SetLayeredWindowAttributes(overflow_hwnd, COLORREF(0), 1, LWA_ALPHA);
         }
+
+        let drag_ghost_hwnd = unsafe {
+            CreateWindowExW(
+                ex_ghost,
+                PCWSTR(ghost_class_w.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                layout.icon_px.max(16),
+                layout.icon_px.max(16),
+                None,
+                None,
+                Some(hinstance),
+                None,
+            )
+        }
+        .map_err(|e| format!("CreateWindowExW({DRAG_GHOST_CLASS}) failed: {e}"))?;
 
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (drop_tx, drop_rx) = mpsc::channel();
@@ -451,8 +503,15 @@ impl DockApp {
             hit_windows: Vec::new(),
             overflow_hwnd,
             gap_drop_hwnd,
+            drag_ghost_hwnd,
+            drag_ghost_size: layout.icon_px.max(16),
+            drag_ghost_visible: false,
+            drag_ghost_surface: CachedSurface::new(),
             _gap_drop_target: gap_dt_opt,
             gap_drop_visible: false,
+            ole_drag_active: false,
+            ole_payload: DropPayloadKind::AppOrPin,
+            ole_watchdog_active: false,
             ole_insert_idx: None,
             tray,
             tooltip,
@@ -529,6 +588,7 @@ impl DockApp {
             edge: self.settings.edge,
             icon_dip: self.settings.icon_dip,
             gap_dip: self.settings.gap_dip,
+            edge_margin_dip: self.settings.edge_margin_dip,
             max_zoom: self.settings.max_zoom,
             ..Default::default()
         }
@@ -580,7 +640,7 @@ impl DockApp {
 
         let app_ptr: *mut DockApp = self;
         for (idx, rect) in self.layout.hit_rects.iter().enumerate() {
-            let ex_hit = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+            let ex_hit = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
             let Ok(hit) = (unsafe {
                 CreateWindowExW(
                     ex_hit,
@@ -756,10 +816,13 @@ impl DockApp {
             .reorder
             .as_ref()
             .filter(|r| r.active)
-            .map(|r| r.insert_at)
-            .or(self.ole_insert_idx);
+            .and_then(|r| {
+                r.insert_at
+                    .filter(|&ins| reorder_dest_index(r.source_idx, ins) != r.source_idx)
+            })
+            .or_else(|| self.ole_insert_idx.filter(|_| self.ole_drag_active));
         if let Some(ins) = preview_idx {
-            self.draw_insertion_bar(&mut canvas, ins);
+            self.draw_insertion_bar(&mut canvas, ins, &spread_offsets);
         }
 
         let hdc_screen = unsafe { windows::Win32::Graphics::Gdi::GetDC(None) };
@@ -949,7 +1012,21 @@ impl DockApp {
             if self.visible != want_visible {
                 self.visible = want_visible;
                 self.apply_visibility();
+                visibility_applied = true;
             }
+        }
+
+        // Keep the dock immediately above the desktop (Progman/WorkerW) so Show Desktop
+        // (3-finger swipe down / Win+D) never covers the dock: Windows raises the desktop
+        // host in Z-order during Show Desktop, which would otherwise hide a non-topmost dock
+        // until an app or the Start button is clicked. Normal app windows still sit above it.
+        if !visibility_applied
+            && self.visible
+            && !self.fullscreen_suppressed
+            && !self.settings.pins.is_empty()
+            && windows_track::is_desktop_above_hwnd(self.visual_hwnd)
+        {
+            self.apply_visibility();
         }
 
         if changed {
@@ -1006,8 +1083,11 @@ impl DockApp {
         }
     }
 
-    fn draw_insertion_bar(&self, canvas: &mut BgraImage, insert_idx: usize) {
+    /// Draws the insertion bar using the frame's live `spread_offsets` so it stays aligned
+    /// with the visible gaps between icons even while magnification is settling back to rest.
+    fn draw_insertion_bar(&self, canvas: &mut BgraImage, insert_idx: usize, spread_offsets: &[i32]) {
         let horiz = self.layout.edge.is_horizontal();
+        let spread_at = |i: usize| spread_offsets.get(i).copied().unwrap_or(0);
         let pos = if self.layout.hit_rects.is_empty() {
             if horiz {
                 (canvas.width as i32) / 2
@@ -1015,25 +1095,30 @@ impl DockApp {
                 (canvas.height as i32) / 2
             }
         } else if insert_idx == 0 {
+            let s0 = spread_at(0);
             if horiz {
-                self.layout.hit_rects[0].left - self.layout.visual_rect.left - 5
+                self.layout.hit_rects[0].left + s0 - self.layout.visual_rect.left - 5
             } else {
-                self.layout.hit_rects[0].top - self.layout.visual_rect.top - 5
+                self.layout.hit_rects[0].top + s0 - self.layout.visual_rect.top - 5
             }
         } else if insert_idx >= self.layout.hit_rects.len() {
-            let last = self.layout.hit_rects.last().unwrap();
+            let last_idx = self.layout.hit_rects.len() - 1;
+            let last = &self.layout.hit_rects[last_idx];
+            let sl = spread_at(last_idx);
             if horiz {
-                last.right - self.layout.visual_rect.left + 3
+                last.right + sl - self.layout.visual_rect.left + 3
             } else {
-                last.bottom - self.layout.visual_rect.top + 3
+                last.bottom + sl - self.layout.visual_rect.top + 3
             }
         } else {
             let prev = &self.layout.hit_rects[insert_idx - 1];
             let next = &self.layout.hit_rects[insert_idx];
+            let sp = spread_at(insert_idx - 1);
+            let sn = spread_at(insert_idx);
             if horiz {
-                (prev.right + next.left) / 2 - self.layout.visual_rect.left
+                (prev.right + sp + next.left + sn) / 2 - self.layout.visual_rect.left
             } else {
-                (prev.bottom + next.top) / 2 - self.layout.visual_rect.top
+                (prev.bottom + sp + next.top + sn) / 2 - self.layout.visual_rect.top
             }
         };
 
@@ -1109,8 +1194,9 @@ impl DockApp {
     }
 
     fn set_hover(&mut self, idx: Option<usize>, cursor_pt: Option<POINT>) {
-        // Freeze magnification during incoming OLE drags so targets don't move.
-        if self.gap_drop_visible {
+        // Freeze magnification during incoming OLE drags so targets don't move,
+        // while still allowing `None` so icons can settle cleanly back to rest.
+        if self.gap_drop_visible && idx.is_some() {
             return;
         }
         if idx.is_some() && self.hover_leave_timer_active {
@@ -1146,6 +1232,90 @@ impl DockApp {
         let _ = prev_hovered;
     }
 
+    /// Shows a translucent click-through ghost copy of `idx`'s icon centered at `(x, y)`
+    /// while dragging a pin inside or out of the dock.
+    fn show_drag_ghost(&mut self, idx: usize, x: i32, y: i32) {
+        let Some(img) = self.icons_rest.get(idx) else {
+            return;
+        };
+        let w = img.width.max(1);
+        let h = img.height.max(1);
+        self.drag_ghost_size = w as i32;
+        let left = x - (w as i32) / 2;
+        let top = y - (h as i32) / 2;
+
+        let hdc_screen = unsafe { windows::Win32::Graphics::Gdi::GetDC(None) };
+        if self.drag_ghost_surface.ensure(hdc_screen, w, h) {
+            unsafe { img.copy_to_dib(self.drag_ghost_surface.bits) };
+            let pt_dst = POINT { x: left, y: top };
+            let size = SIZE {
+                cx: w as i32,
+                cy: h as i32,
+            };
+            let pt_src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 220,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = unsafe {
+                UpdateLayeredWindow(
+                    self.drag_ghost_hwnd,
+                    Some(hdc_screen),
+                    Some(&pt_dst),
+                    Some(&size),
+                    Some(self.drag_ghost_surface.hdc_mem),
+                    Some(&pt_src),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                )
+            };
+        }
+        let _ = unsafe { windows::Win32::Graphics::Gdi::ReleaseDC(None, hdc_screen) };
+        unsafe {
+            let _ = SetWindowPos(
+                self.drag_ghost_hwnd,
+                Some(HWND_TOPMOST),
+                left,
+                top,
+                w as i32,
+                h as i32,
+                SWP_NOACTIVATE,
+            );
+            let _ = ShowWindow(self.drag_ghost_hwnd, SW_SHOWNOACTIVATE);
+        }
+        self.drag_ghost_visible = true;
+    }
+
+    fn move_drag_ghost(&self, x: i32, y: i32) {
+        if !self.drag_ghost_visible {
+            return;
+        }
+        let half = self.drag_ghost_size / 2;
+        unsafe {
+            let _ = SetWindowPos(
+                self.drag_ghost_hwnd,
+                Some(HWND_TOPMOST),
+                x - half,
+                y - half,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+    }
+
+    fn hide_drag_ghost(&mut self) {
+        if self.drag_ghost_visible {
+            unsafe {
+                let _ = ShowWindow(self.drag_ghost_hwnd, SW_HIDE);
+            }
+            self.drag_ghost_visible = false;
+        }
+    }
+
     fn cancel_tooltip(&mut self) {
         self.tooltip_pending_idx = None;
         if self.tooltip_timer_active {
@@ -1159,6 +1329,11 @@ impl DockApp {
 
     fn set_gap_drop_overlay(&mut self, show: bool) {
         if self.gap_drop_visible == show {
+            if !show {
+                self.stop_ole_watchdog();
+                self.ole_drag_active = false;
+                self.ole_insert_idx = None;
+            }
             return;
         }
         self.gap_drop_visible = show;
@@ -1175,12 +1350,106 @@ impl DockApp {
                     SWP_NOACTIVATE,
                 );
                 let _ = ShowWindow(self.gap_drop_hwnd, SW_SHOWNOACTIVATE);
+                self.start_ole_watchdog();
             } else {
                 let _ = ShowWindow(self.gap_drop_hwnd, SW_HIDE);
+                self.stop_ole_watchdog();
             }
         }
         if !show {
+            self.ole_drag_active = false;
             self.ole_insert_idx = None;
+        }
+    }
+
+    /// Starts a lightweight timer ONLY while the OLE gap-drop overlay is visible.
+    /// Guarantees the overlay and insertion bar clear even if a drag source cancels or
+    /// drops outside without delivering `DragLeave`.
+    fn start_ole_watchdog(&mut self) {
+        if !self.ole_watchdog_active {
+            let id = unsafe { SetTimer(Some(self.visual_hwnd), TIMER_OLE_WATCHDOG, OLE_WATCHDOG_MS, None) };
+            self.ole_watchdog_active = id != 0;
+        }
+    }
+
+    fn stop_ole_watchdog(&mut self) {
+        if self.ole_watchdog_active {
+            let _ = unsafe { KillTimer(Some(self.visual_hwnd), TIMER_OLE_WATCHDOG) };
+            self.ole_watchdog_active = false;
+        }
+    }
+
+    /// Moves a pin and its parallel icon/running-state slots together so reordering is
+    /// instant, keeps running indicator dots glued to their apps, and never hits disk icons.
+    fn move_pin_in_memory(&mut self, from: usize, to: usize) {
+        let len = self.settings.pins.len();
+        if from >= len || to >= len || from == to {
+            return;
+        }
+        let p = self.settings.pins.remove(from);
+        self.settings.pins.insert(to, p);
+        if from < self.pin_running.len() && to <= self.pin_running.len() {
+            let run = self.pin_running.remove(from);
+            self.pin_running.insert(to, run);
+        }
+        if from < self.icons_raw.len() && to <= self.icons_raw.len() {
+            let raw = self.icons_raw.remove(from);
+            self.icons_raw.insert(to, raw);
+        }
+        if from < self.icons_rest.len() && to <= self.icons_rest.len() {
+            let rest = self.icons_rest.remove(from);
+            self.icons_rest.insert(to, rest);
+        }
+    }
+
+    fn is_point_near_dock(&self, x: i32, y: i32) -> bool {
+        let pad = 64;
+        let vr = self.layout.visual_rect;
+        x >= vr.left - pad && x <= vr.right + pad && y >= vr.top - pad && y <= vr.bottom + pad
+    }
+
+    /// Single source of truth for both the live OLE drop indicator (`DragOver`) and the
+    /// actual drop action (`Drop`), preventing misleading insertion bars or hijacked drops.
+    fn compute_ole_drop_action(&self, x: i32, y: i32, payload: DropPayloadKind) -> OleDropAction {
+        match payload {
+            DropPayloadKind::IconImage if !self.settings.locked => {
+                if let Some(hit_idx) = self
+                    .layout
+                    .hit_rects
+                    .iter()
+                    .position(|r| is_center_drop_zone(*r, self.layout.edge, x, y))
+                    && !self.settings.pins.get(hit_idx).is_some_and(PinItem::is_separator)
+                {
+                    return OleDropAction::IconOverride(hit_idx);
+                }
+            }
+            DropPayloadKind::Document => {
+                if let Some(hit_idx) = self
+                    .layout
+                    .hit_rects
+                    .iter()
+                    .position(|r| is_center_drop_zone(*r, self.layout.edge, x, y))
+                    && self
+                        .settings
+                        .pins
+                        .get(hit_idx)
+                        .is_some_and(shell::pin_accepts_open_with)
+                {
+                    return OleDropAction::OpenWith(hit_idx);
+                }
+            }
+            DropPayloadKind::AppOrPin | DropPayloadKind::IconImage => {}
+        }
+
+        if !self.settings.locked {
+            OleDropAction::Insert(insertion_index_for_point(
+                &self.layout.hit_rects,
+                self.layout.edge,
+                x,
+                y,
+            ))
+        } else {
+            OleDropAction::None
         }
     }
 
@@ -1191,10 +1460,22 @@ impl DockApp {
                 raw_input::unregister_mouse_sink();
                 self.raw_input_active = false;
             }
+            // Exclude our own dock windows so `desktop_insert_after` never returns one of
+            // them as `hWndInsertAfter`, and seat all dock layers just above the desktop
+            // host (Progman/WorkerW) rather than `HWND_BOTTOM` so Show Desktop never hides it.
+            let mut own_hwnds = Vec::with_capacity(self.hit_windows.len() + 2);
+            own_hwnds.push(self.visual_hwnd);
+            for hw in &self.hit_windows {
+                own_hwnds.push(hw.hwnd);
+            }
+            own_hwnds.push(self.overflow_hwnd);
+            let insert_after = windows_track::desktop_insert_after(&own_hwnds);
             unsafe {
+                // Place immediately above the desktop (Progman/WorkerW) so normal app windows
+                // cover the dock, while Show Desktop (3-finger swipe down / Win+D) never hides it.
                 let _ = SetWindowPos(
                     self.visual_hwnd,
-                    Some(HWND_TOPMOST),
+                    Some(insert_after),
                     self.layout.visual_rect.left,
                     self.layout.visual_rect.top,
                     self.layout.visual_rect.width(),
@@ -1208,7 +1489,7 @@ impl DockApp {
                     unsafe {
                         let _ = SetWindowPos(
                             hw.hwnd,
-                            Some(HWND_TOPMOST),
+                            Some(insert_after),
                             r.left,
                             r.top,
                             r.width(),
@@ -1228,7 +1509,7 @@ impl DockApp {
                 unsafe {
                     let _ = SetWindowPos(
                         self.overflow_hwnd,
-                        Some(HWND_TOPMOST),
+                        Some(insert_after),
                         ovf.left,
                         ovf.top,
                         ovf.width(),
@@ -1244,6 +1525,10 @@ impl DockApp {
             }
         } else {
             self.cancel_tooltip();
+            self.hide_drag_ghost();
+            if self.reorder.take().is_some() {
+                let _ = unsafe { ReleaseCapture() };
+            }
             self.set_gap_drop_overlay(false);
             if let Some(ref pacer) = self.pacer {
                 pacer.set_active(false);
@@ -1278,7 +1563,7 @@ impl DockApp {
         self.shadow_cache =
             BgraImage::soft_shadow(self.layout.icon_px as u32, self.layout.shadow_pad_px as u32);
         self.rebuild_rest_icons();
-        if rebuild_hits {
+        if rebuild_hits || self.hit_windows.len() != self.layout.hit_rects.len() {
             self.rebuild_hit_windows();
         }
         self.render_visual();
@@ -1360,11 +1645,9 @@ impl DockApp {
                         && from < self.settings.pins.len()
                         && to < self.settings.pins.len()
                     {
-                        let p = self.settings.pins.remove(from);
-                        self.settings.pins.insert(to, p);
+                        self.move_pin_in_memory(from, to);
                         self.persist_settings();
-                        self.reload_icons();
-                        self.relayout(false);
+                        self.render_visual();
                         self.sync_settings_ui();
                     }
                 }
@@ -1394,6 +1677,7 @@ impl DockApp {
                     visibility_mode,
                     icon_dip,
                     gap_dip,
+                    edge_margin_dip,
                     max_zoom,
                     anim_speed_ms,
                     reveal_dwell_ms,
@@ -1416,6 +1700,7 @@ impl DockApp {
                     self.settings.auto_hide = visibility_mode == VisibilityMode::AutoHide;
                     self.settings.icon_dip = icon_dip;
                     self.settings.gap_dip = gap_dip;
+                    self.settings.edge_margin_dip = edge_margin_dip;
                     self.settings.max_zoom = max_zoom;
                     self.settings.anim_speed_ms = anim_speed_ms;
                     self.settings.reveal_dwell_ms = reveal_dwell_ms;
@@ -1464,55 +1749,78 @@ impl DockApp {
     fn process_drop_events(&mut self) {
         while let Ok(evt) = self.drop_rx.try_recv() {
             match evt {
-                DropEvent::Enter { target, x, y } => {
-                    if let DropTargetKind::Pin(_) = target
-                        && !self.settings.locked
-                    {
-                        self.set_gap_drop_overlay(true);
-                        self.ole_insert_idx = Some(insertion_index_for_point(
-                            &self.layout.hit_rects,
-                            self.layout.edge,
-                            x,
-                            y,
-                        ));
+                DropEvent::Enter {
+                    target,
+                    x,
+                    y,
+                    payload,
+                } => {
+                    if matches!(target, DropTargetKind::Pin(_) | DropTargetKind::GapOverlay) {
+                        self.ole_drag_active = true;
+                        self.ole_payload = payload;
+                        if matches!(target, DropTargetKind::Pin(_)) {
+                            // Settle icons back to rest before showing the overlay so hit rects
+                            // and the insertion bar line up exactly with the rendered icons.
+                            self.set_hover(None, None);
+                            self.set_gap_drop_overlay(true);
+                        }
+                        self.ole_insert_idx = match self.compute_ole_drop_action(x, y, payload) {
+                            OleDropAction::Insert(ins) => Some(ins),
+                            _ => None,
+                        };
                         self.render_visual();
                     }
                 }
                 DropEvent::Over { target, x, y } => {
-                    if matches!(target, DropTargetKind::GapOverlay | DropTargetKind::Pin(_))
-                        && !self.settings.locked
-                    {
-                        let idx = insertion_index_for_point(
-                            &self.layout.hit_rects,
-                            self.layout.edge,
-                            x,
-                            y,
-                        );
-                        if self.ole_insert_idx != Some(idx) {
-                            self.ole_insert_idx = Some(idx);
+                    // Ignore stale `Over` messages after a drag ended or from an occluded Pin
+                    // window after `GapOverlay` has taken over; otherwise the bar can get stuck.
+                    let relevant = matches!(target, DropTargetKind::GapOverlay)
+                        || (matches!(target, DropTargetKind::Pin(_)) && !self.gap_drop_visible);
+                    if self.ole_drag_active && relevant {
+                        let next = match self.compute_ole_drop_action(x, y, self.ole_payload) {
+                            OleDropAction::Insert(ins) => Some(ins),
+                            _ => None,
+                        };
+                        if self.ole_insert_idx != next {
+                            self.ole_insert_idx = next;
                             self.render_visual();
                         }
                     }
                 }
-                DropEvent::Leave { target } => {
-                    if matches!(target, DropTargetKind::GapOverlay | DropTargetKind::Pin(_)) {
+                DropEvent::Leave { target } => match target {
+                    // Showing `gap_drop_hwnd` topmost over a `Pin` window immediately triggers
+                    // `Pin::DragLeave` while OLE transfers to `GapOverlay`. Ignoring that
+                    // handoff prevents flicker/ping-pong; `GapOverlay::DragLeave` and
+                    // `TIMER_OLE_WATCHDOG` handle real exits cleanly.
+                    DropTargetKind::Pin(_) => {
+                        if !self.gap_drop_visible {
+                            self.ole_drag_active = false;
+                            self.ole_insert_idx = None;
+                            self.render_visual();
+                        }
+                    }
+                    DropTargetKind::GapOverlay => {
                         self.set_gap_drop_overlay(false);
                         self.render_visual();
+                        self.sync_hover_to_cursor();
                     }
-                }
+                    DropTargetKind::SettingsAddZone => {}
+                },
                 DropEvent::Drop {
                     target,
                     x,
                     y,
                     paths,
                 } => {
+                    let payload = self.ole_payload;
                     self.set_gap_drop_overlay(false);
                     match target {
                         DropTargetKind::SettingsAddZone => {
                             if !self.settings.locked {
                                 for p in paths {
                                     let label = config::derive_label(&p, "");
-                                    self.settings.pins.push(PinItem::new_path(label, p));
+                                    let target = shell::adopt_desktop_shortcut(&p);
+                                    self.settings.pins.push(PinItem::new_path(label, target));
                                 }
                                 self.persist_settings();
                                 self.reload_icons();
@@ -1523,43 +1831,34 @@ impl DockApp {
                         }
                         DropTargetKind::Pin(pin_idx) => self.handle_pin_drop(pin_idx, &paths),
                         DropTargetKind::GapOverlay => {
-                            if let Some(hit_idx) =
-                                self.layout.hit_rects.iter().position(|r| r.contains(x, y))
-                            {
-                                let p0 = Path::new(&paths[0]);
-                                if cache::is_supported_icon_image(p0)
-                                    || (paths.len() == 1
-                                        && self
-                                            .settings
-                                            .pins
-                                            .get(hit_idx)
-                                            .is_some_and(shell::pin_accepts_open_with))
-                                {
+                            match self.compute_ole_drop_action(x, y, payload) {
+                                OleDropAction::IconOverride(hit_idx)
+                                | OleDropAction::OpenWith(hit_idx) => {
                                     self.handle_pin_drop(hit_idx, &paths);
-                                    self.render_visual();
-                                    continue;
                                 }
-                            }
-                            if !self.settings.locked {
-                                let start_ins = insertion_index_for_point(
-                                    &self.layout.hit_rects,
-                                    self.layout.edge,
-                                    x,
-                                    y,
-                                );
-                                for (offset, p) in paths.into_iter().enumerate() {
-                                    let label = config::derive_label(&p, "");
-                                    let pos = (start_ins + offset).min(self.settings.pins.len());
-                                    self.settings.pins.insert(pos, PinItem::new_path(label, p));
+                                OleDropAction::Insert(start_ins) => {
+                                    if !self.settings.locked {
+                                        for (offset, p) in paths.into_iter().enumerate() {
+                                            let label = config::derive_label(&p, "");
+                                            let target = shell::adopt_desktop_shortcut(&p);
+                                            let pos =
+                                                (start_ins + offset).min(self.settings.pins.len());
+                                            self.settings
+                                                .pins
+                                                .insert(pos, PinItem::new_path(label, target));
+                                        }
+                                        self.persist_settings();
+                                        self.reload_icons();
+                                        self.relayout(true);
+                                        self.sync_settings_ui();
+                                    }
                                 }
-                                self.persist_settings();
-                                self.reload_icons();
-                                self.relayout(true);
-                                self.sync_settings_ui();
+                                OleDropAction::None => {}
                             }
                         }
                     }
                     self.render_visual();
+                    self.sync_hover_to_cursor();
                 }
             }
         }
@@ -1715,6 +2014,9 @@ impl DockApp {
     pub fn cleanup(&mut self) {
         self.cancel_dwell_timer();
         self.cancel_tooltip();
+        self.hide_drag_ghost();
+        self.drag_ghost_surface.destroy();
+        self.stop_ole_watchdog();
         if self.hover_leave_timer_active {
             let _ = unsafe { KillTimer(Some(self.visual_hwnd), TIMER_HOVER_LEAVE) };
             self.hover_leave_timer_active = false;
@@ -1762,6 +2064,10 @@ impl DockApp {
         if !self.overflow_hwnd.0.is_null() {
             let _ = unsafe { DestroyWindow(self.overflow_hwnd) };
             self.overflow_hwnd = HWND(null_mut());
+        }
+        if !self.drag_ghost_hwnd.0.is_null() {
+            let _ = unsafe { DestroyWindow(self.drag_ghost_hwnd) };
+            self.drag_ghost_hwnd = HWND(null_mut());
         }
         if !self.visual_hwnd.0.is_null() {
             let _ = unsafe { DestroyWindow(self.visual_hwnd) };
@@ -1907,6 +2213,21 @@ unsafe extern "system" fn visual_wnd_proc(
                 }
                 return LRESULT(0);
             }
+            WM_TIMER if wparam.0 == TIMER_OLE_WATCHDOG => {
+                let mut pt = POINT::default();
+                let cursor_ok = unsafe { GetCursorPos(&mut pt) }.is_ok()
+                    && app.is_point_near_dock(pt.x, pt.y);
+                let btn_down = unsafe {
+                    (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
+                        || (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0
+                };
+                if !cursor_ok || !btn_down {
+                    app.set_gap_drop_overlay(false);
+                    app.render_visual();
+                    app.sync_hover_to_cursor();
+                }
+                return LRESULT(0);
+            }
             WM_TIMER if wparam.0 == TIMER_TOOLTIP_DELAY => {
                 let _ = unsafe { KillTimer(Some(app.visual_hwnd), TIMER_TOOLTIP_DELAY) };
                 app.tooltip_timer_active = false;
@@ -2010,7 +2331,7 @@ unsafe extern "system" fn hit_wnd_proc(
                     start_x: pt.x,
                     start_y: pt.y,
                     active: false,
-                    insert_at: idx,
+                    insert_at: None,
                 });
                 unsafe { SetCapture(hwnd) };
                 return LRESULT(0);
@@ -2028,23 +2349,71 @@ unsafe extern "system" fn hit_wnd_proc(
 
                 let mut pt = POINT::default();
                 let _ = unsafe { GetCursorPos(&mut pt) };
-                if let Some(ref mut r) = app.reorder {
-                    let moved = (pt.x - r.start_x).abs() > 6 || (pt.y - r.start_y).abs() > 6;
-                    if !app.settings.locked && (r.active || moved) {
-                        r.active = true;
-                        let new_ins = insertion_index_for_point(
-                            &app.layout.hit_rects,
-                            app.layout.edge,
-                            pt.x,
-                            pt.y,
-                        );
-                        if r.insert_at != new_ins {
-                            r.insert_at = new_ins;
-                            app.render_visual();
+                if app.reorder.is_some() {
+                    // If the left button was released outside without firing WM_LBUTTONUP,
+                    // cancel immediately so the insertion bar never stays stuck on screen.
+                    if (wparam.0 & MK_LBUTTON_FLAG) == 0 {
+                        app.reorder = None;
+                        app.hide_drag_ghost();
+                        let _ = unsafe { ReleaseCapture() };
+                        app.render_visual();
+                        app.sync_hover_to_cursor();
+                        return LRESULT(0);
+                    }
+                    let mut became_active = false;
+                    let mut source_idx_for_ghost = None;
+                    let mut need_render = false;
+                    let near_dock = app.is_point_near_dock(pt.x, pt.y);
+                    if let Some(ref mut r) = app.reorder {
+                        let moved = (pt.x - r.start_x).abs() > 6 || (pt.y - r.start_y).abs() > 6;
+                        if !app.settings.locked && (r.active || moved) {
+                            if !r.active {
+                                r.active = true;
+                                became_active = true;
+                                source_idx_for_ghost = Some(r.source_idx);
+                            }
+                            let new_ins = if near_dock {
+                                Some(insertion_index_for_point(
+                                    &app.layout.hit_rects,
+                                    app.layout.edge,
+                                    pt.x,
+                                    pt.y,
+                                ))
+                            } else {
+                                None
+                            };
+                            if r.insert_at != new_ins {
+                                r.insert_at = new_ins;
+                                need_render = true;
+                            }
                         }
+                    }
+                    if became_active {
+                        // Return icons to rest so visual gaps match hit rects during reorder.
+                        app.set_hover(None, None);
+                        if let Some(src) = source_idx_for_ghost
+                            && !app.settings.pins.get(src).is_some_and(PinItem::is_separator)
+                        {
+                            app.show_drag_ghost(src, pt.x, pt.y);
+                        }
+                    } else if app.drag_ghost_visible {
+                        app.move_drag_ghost(pt.x, pt.y);
+                    }
+                    if need_render {
+                        app.render_visual();
                     }
                 } else {
                     app.set_hover(Some(idx), Some(pt));
+                }
+                return LRESULT(0);
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                // Any lost mouse capture (Alt+Tab, popup, taskbar click, fullscreen transition)
+                // must clear reorder state immediately so the insertion bar cannot stay stuck.
+                app.hide_drag_ghost();
+                if app.reorder.take().is_some() {
+                    app.render_visual();
+                    app.sync_hover_to_cursor();
                 }
                 return LRESULT(0);
             }
@@ -2063,6 +2432,7 @@ unsafe extern "system" fn hit_wnd_proc(
                 return LRESULT(0);
             }
             WM_KEYDOWN if wparam.0 as i32 == VK_ESCAPE.0 as i32 => {
+                app.hide_drag_ghost();
                 if app.reorder.take().is_some() {
                     let _ = unsafe { ReleaseCapture() };
                     app.render_visual();
@@ -2070,31 +2440,73 @@ unsafe extern "system" fn hit_wnd_proc(
                 return LRESULT(0);
             }
             WM_LBUTTONUP => {
+                // Take `reorder` BEFORE calling `ReleaseCapture()` because `ReleaseCapture()`
+                // synchronously dispatches `WM_CAPTURECHANGED`, which clears `app.reorder`.
+                let reorder = app.reorder.take();
+                app.hide_drag_ghost();
                 let _ = unsafe { ReleaseCapture() };
-                if let Some(r) = app.reorder.take() {
+                if let Some(r) = reorder {
                     if r.active && !app.settings.locked {
                         let mut pt = POINT::default();
                         let _ = unsafe { GetCursorPos(&mut pt) };
-                        let pad = 64;
-                        let vr = app.layout.visual_rect;
-                        let near = pt.x >= vr.left - pad
-                            && pt.x <= vr.right + pad
-                            && pt.y >= vr.top - pad
-                            && pt.y <= vr.bottom + pad;
-                        if near && r.source_idx < app.settings.pins.len() {
-                            let mut dest = r.insert_at;
-                            if dest > r.source_idx {
-                                dest -= 1;
-                            }
-                            if dest != r.source_idx && dest < app.settings.pins.len() {
-                                let p = app.settings.pins.remove(r.source_idx);
-                                app.settings.pins.insert(dest, p);
+                        if r.source_idx < app.settings.pins.len() {
+                            if app.is_point_near_dock(pt.x, pt.y) {
+                                if let Some(ins) = r.insert_at {
+                                    let dest = reorder_dest_index(r.source_idx, ins);
+                                    if dest != r.source_idx && dest < app.settings.pins.len() {
+                                        app.move_pin_in_memory(r.source_idx, dest);
+                                        app.persist_settings();
+                                        app.sync_settings_ui();
+                                    }
+                                }
+                                app.render_visual();
+                            } else {
+                                // Dragged outside the dock drop zone while unlocked: remove it
+                                // immediately for snappy feedback, then create & position the
+                                // Desktop shortcut off the UI thread with SHChangeNotify.
+                                let pin = app.settings.pins.remove(r.source_idx);
+                                let pin_for_desktop = pin.clone();
+                                let drop_x = pt.x;
+                                let drop_y = pt.y;
+                                app.last_removed = Some(RemovedUndo {
+                                    index: r.source_idx,
+                                    pin,
+                                });
                                 app.persist_settings();
                                 app.reload_icons();
+                                app.relayout(true);
                                 app.sync_settings_ui();
+
+                                if !pin_for_desktop.is_separator() {
+                                    std::thread::spawn(move || {
+                                        unsafe {
+                                            let _ = windows::Win32::System::Com::CoInitializeEx(
+                                                None,
+                                                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+                                            );
+                                        }
+                                        if let Some(lnk_path) =
+                                            shell::create_desktop_shortcut(&pin_for_desktop)
+                                            && !shell::position_desktop_icon(
+                                                &lnk_path, drop_x, drop_y,
+                                            )
+                                        {
+                                            std::thread::sleep(std::time::Duration::from_millis(
+                                                120,
+                                            ));
+                                            let _ = shell::position_desktop_icon(
+                                                &lnk_path, drop_x, drop_y,
+                                            );
+                                        }
+                                        unsafe {
+                                            windows::Win32::System::Com::CoUninitialize();
+                                        }
+                                    });
+                                }
                             }
+                        } else {
+                            app.render_visual();
                         }
-                        app.render_visual();
                     } else {
                         app.handle_pin_left_click(idx);
                     }
@@ -2133,7 +2545,8 @@ unsafe extern "system" fn hit_wnd_proc(
                         }
                     }
                     PIN_CMD_REMOVE => {
-                        if !app.settings.locked && idx < app.settings.pins.len() {
+                        // Right-click removal remains allowed even when the dock is locked.
+                        if idx < app.settings.pins.len() {
                             let pin = app.settings.pins.remove(idx);
                             app.last_removed = Some(RemovedUndo { index: idx, pin });
                             app.persist_settings();
@@ -2187,6 +2600,15 @@ unsafe extern "system" fn overflow_wnd_proc(
 }
 
 unsafe extern "system" fn gap_drop_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+unsafe extern "system" fn drag_ghost_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,

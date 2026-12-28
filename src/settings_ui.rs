@@ -61,6 +61,7 @@ const IDC_HIDE_DELAY: i32 = 2042;
 const IDC_HOTKEY_ENABLED: i32 = 2043;
 const IDC_HOTKEY_MODS: i32 = 2044;
 const IDC_HOTKEY_KEY: i32 = 2045;
+const IDC_EDGE_GAP: i32 = 2046;
 const WM_APP_AUTOSTART_QUERY: u32 = 0x8000 + 41;
 const WM_APP_AUTOSTART_SET_DONE: u32 = 0x8000 + 42;
 
@@ -89,6 +90,7 @@ pub enum SettingsCommand {
         visibility_mode: VisibilityMode,
         icon_dip: f32,
         gap_dip: f32,
+        edge_margin_dip: f32,
         max_zoom: f32,
         anim_speed_ms: u32,
         reveal_dwell_ms: u32,
@@ -117,6 +119,8 @@ pub struct SettingsWindow {
     vis_cb: HWND,
     size_edit: HWND,
     gap_edit: HWND,
+    edge_gap_lbl: HWND,
+    edge_gap_edit: HWND,
     zoom_edit: HWND,
     anim_edit: HWND,
     reveal_edit: HWND,
@@ -614,12 +618,25 @@ impl SettingsWindow {
             IDC_HOTKEY_KEY,
         );
 
+        let edge_gap_lbl = mk_ctrl("STATIC", "Bottom edge gap:", base, 280, 396, 130, 20, 0);
+        let edge_gap_edit = mk_ctrl(
+            "EDIT",
+            "",
+            base | WS_BORDER.0 | WS_TABSTOP.0,
+            414,
+            392,
+            52,
+            24,
+            IDC_EDGE_GAP,
+        );
+        mk_ctrl("STATIC", "DIP (0-64)", base, 474, 396, 90, 20, 0);
+
         mk_ctrl(
             "BUTTON",
             "Apply Appearance & Effects",
             base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
             280,
-            398,
+            430,
             200,
             28,
             IDC_APPLY_PREFS,
@@ -629,7 +646,7 @@ impl SettingsWindow {
             "Open Settings Folder",
             base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
             495,
-            398,
+            430,
             175,
             28,
             IDC_OPEN_FOLDER,
@@ -640,7 +657,7 @@ impl SettingsWindow {
             "Lock items",
             base | BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
             280,
-            440,
+            472,
             110,
             24,
             IDC_LOCK,
@@ -650,18 +667,18 @@ impl SettingsWindow {
             "Start at sign-in",
             base | BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
             400,
-            440,
+            472,
             130,
             24,
             IDC_AUTOSTART,
         );
-        mk_ctrl("STATIC", "Mode:", base, 534, 444, 38, 20, 0);
+        mk_ctrl("STATIC", "Mode:", base, 534, 476, 38, 20, 0);
         let vis_cb = mk_ctrl(
             "COMBOBOX",
             "",
             base | CBS_DROPDOWNLIST as u32 | WS_TABSTOP.0,
             574,
-            440,
+            472,
             96,
             100,
             IDC_VIS_MODE,
@@ -682,7 +699,7 @@ impl SettingsWindow {
             notice.unwrap_or("Ready. Closing Settings does not exit the dock."),
             base,
             280,
-            480,
+            512,
             390,
             70,
             IDC_STATUS,
@@ -718,6 +735,8 @@ impl SettingsWindow {
             vis_cb,
             size_edit,
             gap_edit,
+            edge_gap_lbl,
+            edge_gap_edit,
             zoom_edit,
             anim_edit,
             reveal_edit,
@@ -873,6 +892,14 @@ impl SettingsWindow {
                 PCWSTR(to_wide(&format!("{:.0}", settings.gap_dip)).as_ptr()),
             );
             let _ = SetWindowTextW(
+                self.edge_gap_lbl,
+                PCWSTR(to_wide(&format!("{} edge gap:", settings.edge.label())).as_ptr()),
+            );
+            let _ = SetWindowTextW(
+                self.edge_gap_edit,
+                PCWSTR(to_wide(&format!("{:.0}", settings.edge_margin_dip)).as_ptr()),
+            );
+            let _ = SetWindowTextW(
                 self.zoom_edit,
                 PCWSTR(to_wide(&format!("{:.2}", settings.max_zoom)).as_ptr()),
             );
@@ -1018,6 +1045,20 @@ unsafe extern "system" fn settings_wnd_proc(
                     if sel >= 0 {
                         win.selected = Some(sel as usize);
                         win.populate_fields(sel as usize);
+                    }
+                    return LRESULT(0);
+                }
+                if id == IDC_EDGE && code == 1 {
+                    let e_idx = unsafe {
+                        SendMessageW(win.edge_cb, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0
+                    }
+                    .max(0) as usize;
+                    let edge = DockEdge::from_index(e_idx);
+                    unsafe {
+                        let _ = SetWindowTextW(
+                            win.edge_gap_lbl,
+                            PCWSTR(to_wide(&format!("{} edge gap:", edge.label())).as_ptr()),
+                        );
                     }
                     return LRESULT(0);
                 }
@@ -1231,6 +1272,11 @@ unsafe extern "system" fn settings_wnd_proc(
                             .parse::<f32>()
                             .unwrap_or(8.0)
                             .clamp(0.0, 32.0);
+                        let edge_margin_dip = get_edit_text(win.edge_gap_edit)
+                            .trim()
+                            .parse::<f32>()
+                            .unwrap_or(0.0)
+                            .clamp(0.0, 64.0);
                         let max_zoom = get_edit_text(win.zoom_edit)
                             .trim()
                             .parse::<f32>()
@@ -1308,6 +1354,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             visibility_mode,
                             icon_dip,
                             gap_dip,
+                            edge_margin_dip,
                             max_zoom,
                             anim_speed_ms,
                             reveal_dwell_ms,

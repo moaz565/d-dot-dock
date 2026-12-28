@@ -22,19 +22,19 @@ use windows::Win32::UI::Shell::{
     SHCreateItemFromParsingName, SHQueryUserNotificationState, SLGP_RAWPATH, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SW_RESTORE,
-    SetForegroundWindow, ShowWindow, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WS_EX_TOOLWINDOW,
+    EnumWindows, FindWindowExW, GWL_EXSTYLE, GW_HWNDNEXT, GW_HWNDPREV, GetAncestor,
+    GetClassNameW, GetForegroundWindow, GetTopWindow, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_BOTTOM,
+    HWND_TOP, IsIconic, IsWindowVisible, PostMessageW, SW_RESTORE, SetForegroundWindow,
+    ShowWindow, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_EX_TOOLWINDOW,
 };
-use windows::core::{BOOL, Interface, PCWSTR, PWSTR};
+use windows::core::{BOOL, Interface, PCWSTR, PWSTR, w};
 
 const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
 const EVENT_SYSTEM_MOVESIZEEND: u32 = 0x000B;
 const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
 const EVENT_SYSTEM_MINIMIZEEND: u32 = 0x0017;
-const EVENT_OBJECT_HIDE: u32 = 0x8003;
+const EVENT_OBJECT_REORDER: u32 = 0x8004;
 const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800B;
 const EVENT_OBJECT_DESTROY: u32 = 0x8001;
 
@@ -81,7 +81,9 @@ impl WinEventTracker {
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
-            (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
+            // Include EVENT_OBJECT_REORDER (0x8004) so Windows Show Desktop
+            // (3-finger swipe down / Win+D) Z-order shifts wake us up immediately.
+            (EVENT_OBJECT_DESTROY, EVENT_OBJECT_REORDER),
             (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
         ];
 
@@ -444,7 +446,107 @@ fn exe_matches_target(win: &TrackedWindow, exe_target: &str, args: &str) -> bool
     if pin_stem == "notepad" && win.aumid.to_ascii_lowercase().contains("windowsnotepad") {
         return true;
     }
+    // Steam's main UI window is hosted by `steamwebhelper.exe` rather than `steam.exe`.
+    if pin_stem == "steam"
+        && Path::new(&win.exe_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("steamwebhelper.exe"))
+    {
+        return true;
+    }
     false
+}
+
+/// Parses launch targets from a `.bat`/`.cmd` launcher script (e.g. `start spotify:` -> `spotify`,
+/// `start "" "C:\...\app.exe"` -> `app`), cached so window-event refreshes never hit disk repeatedly.
+fn script_launch_targets_cached(script_path: &str) -> Vec<String> {
+    static SCRIPT_CACHE: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
+    let cache = SCRIPT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = normalize_path(script_path);
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(&key)
+    {
+        return cached.clone();
+    }
+    let targets = std::fs::read_to_string(script_path)
+        .map(|text| parse_script_launch_targets(&text))
+        .unwrap_or_default();
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, targets.clone());
+    }
+    targets
+}
+
+fn parse_script_launch_targets(script: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in script.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if trimmed.is_empty() || lower.starts_with("rem ") || lower.starts_with("::") {
+            continue;
+        }
+        let Some(rest) = lower.strip_prefix("start ") else {
+            continue;
+        };
+        let mut rest = rest.trim_start();
+        // Skip optional window title in quotes: `start "" target`
+        if rest.starts_with('"')
+            && let Some(end_q) = rest[1..].find('"')
+        {
+            let after = rest[end_q + 2..].trim_start();
+            if !after.is_empty() {
+                rest = after;
+            }
+        }
+        // Skip flags like `/b`, `/wait`, `/min`, `/max`, `/d`
+        while rest.starts_with('/') {
+            let Some(skip) = rest.find(char::is_whitespace) else {
+                rest = "";
+                break;
+            };
+            rest = rest[skip..].trim_start();
+        }
+        let token = if let Some(s) = rest.strip_prefix('"') {
+            s.split('"').next().unwrap_or("")
+        } else {
+            rest.split_whitespace().next().unwrap_or("")
+        };
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        // URI protocol launch (e.g. `spotify:` -> `spotify`)
+        if let Some(scheme) = token.strip_suffix(':')
+            && !scheme.is_empty()
+            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '+')
+        {
+            out.push(scheme.to_string());
+        } else if let Some(stem) = Path::new(token).file_stem().and_then(|s| s.to_str())
+            && token.ends_with(".exe")
+            && !stem.is_empty()
+        {
+            out.push(stem.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+fn script_matches_window(win: &TrackedWindow, script_path: &str) -> bool {
+    let targets = script_launch_targets_cached(script_path);
+    if targets.is_empty() {
+        return false;
+    }
+    let win_stem = Path::new(&win.exe_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let win_aumid = win.aumid.to_ascii_lowercase();
+    targets.iter().any(|t| {
+        (!win_stem.is_empty() && win_stem == *t)
+            || (!win_aumid.is_empty() && win_aumid.contains(t.as_str()))
+    })
 }
 
 /// Returns true if `window` matches `pin` by AUMID first, then by resolved executable path.
@@ -522,19 +624,27 @@ pub fn window_matches_pin(win: &TrackedWindow, pin: &PinItem) -> bool {
                 .map(|s| s.to_ascii_lowercase());
             match ext.as_deref() {
                 Some("exe") => exe_matches_target(win, &pin.target, &pin.args),
+                Some("bat") | Some("cmd") => script_matches_window(win, &pin.target),
                 Some("lnk") => {
-                    if let Some(resolved) = resolve_lnk_cached(&pin.target)
-                        && Path::new(&resolved.exe_path)
+                    if let Some(resolved) = resolve_lnk_cached(&pin.target) {
+                        let res_ext = Path::new(&resolved.exe_path)
                             .extension()
                             .and_then(|e| e.to_str())
-                            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-                    {
-                        let args = if pin.args.is_empty() {
-                            &resolved.args
-                        } else {
-                            &pin.args
-                        };
-                        return exe_matches_target(win, &resolved.exe_path, args);
+                            .map(|s| s.to_ascii_lowercase());
+                        match res_ext.as_deref() {
+                            Some("exe") => {
+                                let args = if pin.args.is_empty() {
+                                    &resolved.args
+                                } else {
+                                    &pin.args
+                                };
+                                return exe_matches_target(win, &resolved.exe_path, args);
+                            }
+                            Some("bat") | Some("cmd") => {
+                                return script_matches_window(win, &resolved.exe_path);
+                            }
+                            _ => {}
+                        }
                     }
                     false
                 }
@@ -561,6 +671,107 @@ pub fn focus_window(hwnd: HWND) {
         }
         let _ = SetForegroundWindow(hwnd);
     }
+}
+
+/// Returns true if `hwnd` is a visible top-level desktop host (`Progman` or a `WorkerW`
+/// hosting `SHELLDLL_DefView`).
+///
+/// Why: Windows creates multiple `WorkerW` windows, only one of which actually owns the
+/// desktop icons (`SHELLDLL_DefView`). During Show Desktop (3-finger swipe down / `Win+D`),
+/// Windows raises that desktop host above normal `HWND_BOTTOM` windows.
+fn is_desktop_host(hwnd: HWND) -> bool {
+    if unsafe { !IsWindowVisible(hwnd).as_bool() } {
+        return false;
+    }
+    let cls = get_class_name(hwnd);
+    if cls == "Progman" {
+        return true;
+    }
+    if cls == "WorkerW" {
+        let defview = unsafe { FindWindowExW(Some(hwnd), None, w!("SHELLDLL_DefView"), None) };
+        return defview.is_ok_and(|h| !h.0.is_null());
+    }
+    false
+}
+
+/// Finds the highest visible desktop host (`Progman` or `WorkerW` with `SHELLDLL_DefView`)
+/// in top-level Z-order.
+fn find_highest_desktop_hwnd() -> Option<HWND> {
+    let mut cur = unsafe { GetTopWindow(None) }.ok()?;
+    let mut steps = 0usize;
+    while !cur.0.is_null() && steps < 1024 {
+        if is_desktop_host(cur) {
+            return Some(cur);
+        }
+        cur = match unsafe { GetWindow(cur, GW_HWNDNEXT) } {
+            Ok(next) => next,
+            Err(_) => break,
+        };
+        steps += 1;
+    }
+    None
+}
+
+/// Returns `true` if a desktop host (`Progman` / `WorkerW`) currently sits above `hwnd` in
+/// Z-order.
+///
+/// Why: When the user triggers Show Desktop (e.g. 3-finger swipe down or `Win+D`), Windows
+/// raises the desktop host above `HWND_BOTTOM` windows, which would cover the dock until
+/// another app or the Start menu is clicked. Detecting this lets us re-seat the dock
+/// right above the desktop host.
+pub fn is_desktop_above_hwnd(hwnd: HWND) -> bool {
+    let Some(desktop) = find_highest_desktop_hwnd() else {
+        return false;
+    };
+    let mut cur = match unsafe { GetTopWindow(None) } {
+        Ok(top) => top,
+        Err(_) => return false,
+    };
+    let mut steps = 0usize;
+    while !cur.0.is_null() && steps < 1024 {
+        if cur == hwnd {
+            return false;
+        }
+        if cur == desktop {
+            return true;
+        }
+        cur = match unsafe { GetWindow(cur, GW_HWNDNEXT) } {
+            Ok(next) => next,
+            Err(_) => break,
+        };
+        steps += 1;
+    }
+    false
+}
+
+/// Returns the `hWndInsertAfter` handle to pass to `SetWindowPos` so the dock sits
+/// immediately above the desktop (`Progman` / `WorkerW`) and below all normal app windows.
+///
+/// Why: Placing the dock at `HWND_BOTTOM` leaves it underneath the raised desktop host
+/// during Show Desktop (3-finger swipe down / `Win+D`). Instead, we find the window
+/// directly preceding the desktop host (`GW_HWNDPREV`, skipping our own `exclude` HWNDs
+/// so we never insert after ourselves) and insert after it—keeping the dock above the
+/// desktop at all times while normal app windows still naturally cover it.
+pub fn desktop_insert_after(exclude: &[HWND]) -> HWND {
+    let Some(desktop) = find_highest_desktop_hwnd() else {
+        return HWND_BOTTOM;
+    };
+    let mut cur = desktop;
+    let mut steps = 0usize;
+    while steps < 64 {
+        let Ok(prev) = (unsafe { GetWindow(cur, GW_HWNDPREV) }) else {
+            return HWND_TOP;
+        };
+        if prev.0.is_null() {
+            return HWND_TOP;
+        }
+        if !exclude.contains(&prev) {
+            return prev;
+        }
+        cur = prev;
+        steps += 1;
+    }
+    HWND_TOP
 }
 
 /// Pure overlap helper for Dodge visibility mode.
@@ -765,6 +976,26 @@ mod tests {
             minimized: false,
         };
         assert!(window_matches_pin(&chrome_win, &chrome_pin));
+
+        // Steam UI runs inside `steamwebhelper.exe`, not `steam.exe`
+        let steam_pin = PinItem::new_path("Steam", "C:\\Program Files (x86)\\Steam\\steam.exe");
+        let steam_win = TrackedWindow {
+            hwnd: HWND::default(),
+            pid: 7,
+            title: "Steam".into(),
+            exe_path: "C:\\Program Files (x86)\\Steam\\bin\\cef\\cef.win64\\steamwebhelper.exe"
+                .into(),
+            aumid: String::new(),
+            rect: RectPx::default(),
+            minimized: false,
+        };
+        assert!(window_matches_pin(&steam_win, &steam_pin));
+
+        // Launcher `.bat` parsing (`start spotify:` -> `spotify`)
+        assert_eq!(
+            parse_script_launch_targets("@echo off\n:: comment\nstart spotify:\nexit\n"),
+            vec!["spotify".to_string()]
+        );
     }
 
     #[test]

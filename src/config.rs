@@ -16,6 +16,7 @@ pub struct Settings {
     pub edge: DockEdge,
     pub icon_dip: f32,
     pub gap_dip: f32,
+    pub edge_margin_dip: f32,
     pub max_zoom: f32,
     pub anim_speed_ms: u32,
     pub hover_effect: HoverEffect,
@@ -39,6 +40,7 @@ impl Default for Settings {
             edge: DockEdge::Bottom,
             icon_dip: 48.0,
             gap_dip: 8.0,
+            edge_margin_dip: 0.0,
             max_zoom: 1.4,
             anim_speed_ms: 160,
             hover_effect: HoverEffect::Magnify,
@@ -61,6 +63,7 @@ impl Settings {
     pub fn validate(&mut self) {
         self.icon_dip = self.icon_dip.clamp(24.0, 96.0);
         self.gap_dip = self.gap_dip.clamp(0.0, 32.0);
+        self.edge_margin_dip = self.edge_margin_dip.clamp(0.0, 64.0);
         self.max_zoom = self.max_zoom.clamp(1.0, 2.2);
         self.anim_speed_ms = self.anim_speed_ms.clamp(60, 600);
         self.reveal_dwell_ms = self.reveal_dwell_ms.clamp(50, 2000);
@@ -106,6 +109,10 @@ pub fn settings_path() -> PathBuf {
 
 pub fn icons_store_dir() -> PathBuf {
     settings_dir().join("icons")
+}
+
+pub fn shortcuts_store_dir() -> PathBuf {
+    settings_dir().join("shortcuts")
 }
 
 #[derive(Debug, Clone)]

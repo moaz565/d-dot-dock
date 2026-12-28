@@ -4,8 +4,8 @@ use crate::render::{BgraImage, premultiply_bgra};
 use std::ffi::OsStr;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
-use windows::Win32::Foundation::{HWND, RECT, SIZE};
+use std::path::{Path, PathBuf};
+use windows::Win32::Foundation::{HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GetDIBits, GetObjectW, HGDIOBJ,
@@ -14,22 +14,27 @@ use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
 };
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CoCreateInstance};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CoCreateInstance, IPersistFile,
+};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETSTATE, ABM_GETTASKBARPOS, ABS_AUTOHIDE,
-    AO_NONE, APPBARDATA, ApplicationActivationManager, BHID_EnumItems, FOLDERID_AppsFolder,
-    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
-    FileOpenDialog, IApplicationActivationManager, IEnumShellItems, IFileOpenDialog, IShellItem,
-    IShellItemImageFactory, SHAppBarMessage, SHCreateItemFromParsingName, SHELLEXECUTEINFOW,
-    SHGetKnownFolderItem, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY, SIIGBF_BIGGERSIZEOK,
-    SIIGBF_ICONONLY, ShellExecuteExW,
+    AO_NONE, APPBARDATA, ApplicationActivationManager, BHID_EnumItems, CSIDL_DESKTOP,
+    FOLDERID_AppsFolder, FOLDERID_Desktop, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
+    FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog,
+    IApplicationActivationManager, IEnumShellItems, IFileOpenDialog, IFolderView, IShellBrowser,
+    IShellItem, IShellItemImageFactory, IShellLinkW, IShellWindows, SHAppBarMessage,
+    SHChangeNotify, SHCNE_CREATE, SHCNE_DELETE, SHCNF_PATHW, SHCreateItemFromParsingName,
+    SHELLEXECUTEINFOW, SHGetKnownFolderItem, SHGetKnownFolderPath, SHParseDisplayName,
+    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    SVSI_POSITIONITEM, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellExecuteExW, ShellLink, ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SW_SHOWNORMAL,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{Interface, PCWSTR, PWSTR};
 
 pub fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s)
@@ -486,4 +491,259 @@ pub fn primary_work_area() -> RectPx {
         right: rc.right,
         bottom: rc.bottom,
     }
+}
+
+/// Resolves the user's Desktop folder (handles OneDrive-redirected Desktop paths).
+fn desktop_dir() -> Option<PathBuf> {
+    let pw = unsafe {
+        SHGetKnownFolderPath(
+            &FOLDERID_Desktop,
+            windows::Win32::UI::Shell::KF_FLAG_DEFAULT,
+            None,
+        )
+    }
+    .ok()?;
+    let s = pwstr_to_string(pw);
+    unsafe {
+        windows::Win32::System::Com::CoTaskMemFree(Some(pw.0 as *const _));
+    }
+    if s.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(s))
+    }
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        "Shortcut".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn unique_shortcut_path(dir: &Path, label: &str, ext: &str) -> PathBuf {
+    let base = sanitize_filename(label);
+    let candidate = dir.join(format!("{base}.{ext}"));
+    if !candidate.exists() {
+        return candidate;
+    }
+    for n in 2..=999 {
+        let next = dir.join(format!("{base} ({n}).{ext}"));
+        if !next.exists() {
+            return next;
+        }
+    }
+    dir.join(format!("{base}-{}.{ext}", std::process::id()))
+}
+
+fn notify_shell_change(event: windows::Win32::UI::Shell::SHCNE_ID, path: &Path) {
+    let wide = to_wide(&path.to_string_lossy());
+    unsafe {
+        SHChangeNotify(event, SHCNF_PATHW, Some(wide.as_ptr() as *const _), None);
+    }
+}
+
+/// If `raw_path` is a `.lnk` or `.url` shortcut living directly on the user's Desktop,
+/// moves it into `%APPDATA%\PersonalDock\shortcuts\` and notifies Explorer to remove the
+/// Desktop icon immediately so the app lives only in the dock.
+/// Real executables, folders, and documents are never moved or deleted.
+pub fn adopt_desktop_shortcut(raw_path: &str) -> String {
+    let src = Path::new(raw_path);
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let Some(ext) = ext.filter(|e| e == "lnk" || e == "url") else {
+        return raw_path.to_string();
+    };
+    let Some(desktop) = desktop_dir() else {
+        return raw_path.to_string();
+    };
+    let Some(parent) = src.parent() else {
+        return raw_path.to_string();
+    };
+    if !parent
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&desktop.to_string_lossy())
+    {
+        return raw_path.to_string();
+    }
+
+    let store = crate::config::shortcuts_store_dir();
+    if std::fs::create_dir_all(&store).is_err() {
+        return raw_path.to_string();
+    }
+    let stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Shortcut");
+    let dest = unique_shortcut_path(&store, stem, &ext);
+
+    let moved = std::fs::rename(src, &dest).is_ok()
+        || (std::fs::copy(src, &dest).is_ok() && std::fs::remove_file(src).is_ok());
+    if moved {
+        notify_shell_change(SHCNE_DELETE, src);
+        dest.to_string_lossy().into_owned()
+    } else {
+        raw_path.to_string()
+    }
+}
+
+/// Creates a `.lnk` (or copies an existing `.lnk`/`.url`) shortcut on the user's Desktop
+/// when a pin is dragged out of the dock, and notifies Explorer immediately so it appears
+/// without requiring a manual Refresh.
+pub fn create_desktop_shortcut(pin: &PinItem) -> Option<PathBuf> {
+    if pin.is_separator() {
+        return None;
+    }
+    let desktop = desktop_dir()?;
+
+    if pin.kind == PinKind::Path {
+        let src = Path::new(&pin.target);
+        let ext = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        if let Some(ref ext) = ext
+            && (ext == "lnk" || ext == "url")
+            && src.exists()
+        {
+            let dest = unique_shortcut_path(&desktop, &pin.label, ext);
+            if std::fs::copy(src, &dest).is_ok() {
+                notify_shell_change(SHCNE_CREATE, &dest);
+                return Some(dest);
+            }
+        }
+    }
+
+    let dest = unique_shortcut_path(&desktop, &pin.label, "lnk");
+    let link: IShellLinkW =
+        unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    unsafe {
+        match pin.kind {
+            PinKind::Path => {
+                let _ = link.SetPath(PCWSTR(to_wide(&pin.target).as_ptr()));
+                if !pin.args.is_empty() {
+                    let _ = link.SetArguments(PCWSTR(to_wide(&pin.args).as_ptr()));
+                }
+                if !pin.work_dir.is_empty() {
+                    let _ = link.SetWorkingDirectory(PCWSTR(to_wide(&pin.work_dir).as_ptr()));
+                }
+                if !pin.icon_override.is_empty() {
+                    let _ = link.SetIconLocation(PCWSTR(to_wide(&pin.icon_override).as_ptr()), 0);
+                }
+            }
+            PinKind::PackagedApp => {
+                let _ = link.SetPath(PCWSTR(to_wide("explorer.exe").as_ptr()));
+                let arg = format!("shell:AppsFolder\\{}", pin.aumid);
+                let _ = link.SetArguments(PCWSTR(to_wide(&arg).as_ptr()));
+            }
+            PinKind::Separator => return None,
+        }
+        let persist: IPersistFile = link.cast().ok()?;
+        persist
+            .Save(PCWSTR(to_wide(&dest.to_string_lossy()).as_ptr()), true)
+            .ok()?;
+    }
+    notify_shell_change(SHCNE_CREATE, &dest);
+    Some(dest)
+}
+
+/// Attempts to place the newly created Desktop shortcut at `(screen_x, screen_y)` using
+/// the documented `IShellWindows` -> `IShellBrowser` -> `IFolderView::SelectAndPositionItems`
+/// COM path (no cross-process memory injection). Fails silently if Auto-Arrange is enabled.
+/// Returns `true` if `SelectAndPositionItems` succeeded.
+pub fn position_desktop_icon(shortcut_path: &Path, screen_x: i32, screen_y: i32) -> bool {
+    use windows::Win32::System::Com::IServiceProvider;
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Shell::SID_STopLevelBrowser;
+
+    let Ok(shell_windows): Result<IShellWindows, _> =
+        (unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER) })
+    else {
+        return false;
+    };
+
+    let loc = VARIANT::from(CSIDL_DESKTOP as i32);
+    let empty = VARIANT::default();
+    let mut hwnd_out: i32 = 0;
+    let Ok(disp) = (unsafe {
+        shell_windows.FindWindowSW(
+            &loc,
+            &empty,
+            SWC_DESKTOP,
+            &mut hwnd_out,
+            SWFO_NEEDDISPATCH,
+        )
+    }) else {
+        return false;
+    };
+    let Ok(sp): Result<IServiceProvider, _> = disp.cast() else {
+        return false;
+    };
+    let Ok(browser): Result<IShellBrowser, _> = (unsafe { sp.QueryService(&SID_STopLevelBrowser) })
+    else {
+        return false;
+    };
+    let Ok(view) = (unsafe { browser.QueryActiveShellView() }) else {
+        return false;
+    };
+    let Ok(fv): Result<IFolderView, _> = view.cast() else {
+        return false;
+    };
+
+    let mut full_pidl = std::ptr::null_mut();
+    let wide = to_wide(&shortcut_path.to_string_lossy());
+    if unsafe { SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut full_pidl, 0, None) }.is_err()
+        || full_pidl.is_null()
+    {
+        return false;
+    }
+
+    // Grab the child PIDL (last item ID) expected by `IFolderView::SelectAndPositionItems`.
+    let child_pidl = last_pidl_item(full_pidl);
+    let pt = POINT {
+        x: screen_x,
+        y: screen_y,
+    };
+    let items = [child_pidl];
+    let ok = unsafe {
+        fv.SelectAndPositionItems(
+            items.len() as u32,
+            items.as_ptr(),
+            Some(&pt),
+            SVSI_POSITIONITEM.0 as u32,
+        )
+    }
+    .is_ok();
+    unsafe {
+        windows::Win32::System::Com::CoTaskMemFree(Some(full_pidl as *const _));
+    }
+    ok
+}
+
+fn last_pidl_item(
+    mut pidl: *const windows::Win32::UI::Shell::Common::ITEMIDLIST,
+) -> *const windows::Win32::UI::Shell::Common::ITEMIDLIST {
+    let mut last = pidl;
+    unsafe {
+        while !pidl.is_null() && (*pidl).mkid.cb != 0 {
+            last = pidl;
+            pidl = (pidl as *const u8).add((*pidl).mkid.cb as usize)
+                as *const windows::Win32::UI::Shell::Common::ITEMIDLIST;
+        }
+    }
+    last
 }
