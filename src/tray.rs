@@ -2,12 +2,13 @@ use crate::model::{DockEdge, PinItem};
 use std::ffi::OsStr;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HINSTANCE, HWND, POINT};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HICON, IDI_APPLICATION, LoadIconW,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, IDI_APPLICATION, LoadIconW,
     MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SetForegroundWindow,
     TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TrackPopupMenu,
 };
@@ -53,16 +54,25 @@ pub struct TrayIcon {
 
 impl TrayIcon {
     pub fn new(hwnd: HWND) -> Self {
+        // Load resource ID 1 (embedded via build.rs + assets/app.rc) for the tray icon,
+        // falling back to the generic application icon if unavailable.
+        let app_icon = unsafe {
+            GetModuleHandleW(None)
+                .ok()
+                .and_then(|h| LoadIconW(Some(HINSTANCE::from(h)), PCWSTR(1usize as *const u16)).ok())
+                .or_else(|| LoadIconW(None, IDI_APPLICATION).ok())
+                .unwrap_or_default()
+        };
         let mut nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
             uID: 1,
             uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
             uCallbackMessage: WM_APP_TRAY,
-            hIcon: unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or(HICON::default()),
+            hIcon: app_icon,
             ..Default::default()
         };
-        let tip = to_wide("Personal Dock");
+        let tip = to_wide("D-Dot Dock");
         let len = tip.len().min(nid.szTip.len());
         nid.szTip[..len].copy_from_slice(&tip[..len]);
 

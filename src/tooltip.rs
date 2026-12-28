@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
-const TIP_CLASS: &str = "PersonalDock.Tooltip";
+const TIP_CLASS: &str = "DDotDock.Tooltip";
 
 pub struct TooltipWindow {
     hwnd: HWND,

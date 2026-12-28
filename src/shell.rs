@@ -137,7 +137,7 @@ pub fn launch_packaged_app(aumid: &str, args: &str) {
     };
 }
 
-/// Opens a folder (such as `%APPDATA%\PersonalDock`) in File Explorer.
+/// Opens a folder (such as `%APPDATA%\D-Dot Dock`) in File Explorer.
 pub fn open_folder(path: &Path) {
     let _ = std::fs::create_dir_all(path);
     launch_path(&path.to_string_lossy(), "", "");
@@ -556,7 +556,7 @@ fn notify_shell_change(event: windows::Win32::UI::Shell::SHCNE_ID, path: &Path) 
 }
 
 /// If `raw_path` is a `.lnk` or `.url` shortcut living directly on the user's Desktop,
-/// moves it into `%APPDATA%\PersonalDock\shortcuts\` and notifies Explorer to remove the
+/// moves it into `%APPDATA%\D-Dot Dock\shortcuts\` and notifies Explorer to remove the
 /// Desktop icon immediately so the app lives only in the dock.
 /// Real executables, folders, and documents are never moved or deleted.
 pub fn adopt_desktop_shortcut(raw_path: &str) -> String {

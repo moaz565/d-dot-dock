@@ -40,7 +40,7 @@ fn to_wide(s: &str) -> Vec<u16> {
 }
 
 fn show_startup_error(msg: &str) {
-    let title = to_wide("Personal Dock — Startup Error");
+    let title = to_wide("D-Dot Dock — Startup Error");
     let body = to_wide(msg);
     unsafe {
         let _ = MessageBoxW(
@@ -87,8 +87,8 @@ fn main() {
     }
 
     // Single instance per interactive user session.
-    let mutex_name = to_wide("Local\\PersonalDock.SingleInstance");
-    let wakeup_msg_name = to_wide("PersonalDock.ShowOrFocus");
+    let mutex_name = to_wide("Local\\DDotDock.SingleInstance");
+    let wakeup_msg_name = to_wide("DDotDock.ShowOrFocus");
     let wakeup_msg = unsafe { RegisterWindowMessageW(PCWSTR(wakeup_msg_name.as_ptr())) };
 
     let mutex: HANDLE = match unsafe { CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())) } {

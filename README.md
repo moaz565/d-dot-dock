@@ -1,7 +1,11 @@
-# Personal Windows 11 Dock (`nexus-dock`)
+# D-Dot Dock (`d-dot-dock`)
 
 A lightweight, native Win32 app-launcher dock for Windows 11 written in Rust.
 No Electron, WebView, .NET, service, driver, or resident helper process.
+
+## Download
+
+Download the latest **`d-dot-dock.exe`** directly from the [GitHub Releases](https://github.com/moaz565/d-dot-dock/releases/latest) page and run it — no Rust toolchain or installer required.
 
 ## Features
 
@@ -18,7 +22,7 @@ No Electron, WebView, .NET, service, driver, or resident helper process.
   - Fullscreen suppression (`SHQueryUserNotificationState` + monitor-bounds check; distinguishes maximized windows from fullscreen, preserves prior state during Alt+Tab/Task View, and restores immediately on desktop/taskbar via 3-finger swipe down or `Win+D`).
   - Configurable global hotkey (`Ctrl+Alt+Space` default) with conflict detection (leaves existing app registrations untouched).
   - `TaskbarCreated` tray icon recovery.
-  - Opt-in **Start at sign-in** via **Task Scheduler XML** (`PersonalDock_AutoStart`): current user only, `InteractiveToken`, `LeastPrivilege`, runs on battery and never stops on battery, no execution time limit (`PT0S`), no logon delay (`PT0S`), no duplicate instances (`IgnoreNew`), and full executable path in `<Command>` (handles spaces properly). Works from a standard non-admin session.
+  - Opt-in **Start at sign-in** via **Task Scheduler XML** (`DDotDock_AutoStart`): current user only, `InteractiveToken`, `LeastPrivilege`, runs on battery and never stops on battery, no execution time limit (`PT0S`), no logon delay (`PT0S`), no duplicate instances (`IgnoreNew`), and full executable path in `<Command>` (handles spaces properly). Works from a standard non-admin session.
   - Clear Win32 `MessageBoxW` error dialogs if startup fails or a hotkey conflicts.
 
 ## Build & Run
@@ -28,14 +32,14 @@ Requires Rust stable (`x86_64-pc-windows-msvc`) and Visual Studio Build Tools (C
 ```powershell
 cargo test
 cargo build --release
-.\target\release\nexus-dock.exe
+.\target\release\d-dot-dock.exe
 ```
 
 Optional CLI flags:
 - `--settings` — open Settings on launch
 - `--hidden` — start hidden with Raw Input reveal enabled
 - `--seed-fixture` — seed the 20-pin benchmark fixture if `settings.toml` does not exist yet
-- `--bench-startup` — write `startup_to_first_present_ms` to `%TEMP%\personal-dock-bench.txt`
+- `--bench-startup` — write `startup_to_first_present_ms` to `%TEMP%\d-dot-dock-bench.txt`
 
 ## Settings Controls
 
@@ -46,7 +50,7 @@ Right-click the tray icon → **Settings** (tool window style — hidden from ta
 
 ## Configuration Reference
 
-Settings live at `%APPDATA%\PersonalDock\settings.toml` (written atomically with `.toml.bak` backup; corrupt files are preserved; newer unknown `schema_version` files are never overwritten).
+Settings live at `%APPDATA%\D-Dot Dock\settings.toml` (written atomically with `.toml.bak` backup; corrupt files are preserved; newer unknown `schema_version` files are never overwritten).
 
 | Key | Default | Description |
 |---|---|---|
@@ -67,8 +71,8 @@ Settings live at `%APPDATA%\PersonalDock\settings.toml` (written atomically with
 | `hotkey_vk` | `32` | Virtual-key code (`0x20` = Space) |
 | `hotkey_mods` | `16387` | `MOD_CONTROL \| MOD_ALT \| MOD_NOREPEAT` |
 
-Icon cache (disposable): `%LOCALAPPDATA%\PersonalDock\cache\`
-Custom replacement icons: `%APPDATA%\PersonalDock\icons\`
+Icon cache (disposable): `%LOCALAPPDATA%\D-Dot Dock\cache\`
+Custom replacement icons: `%APPDATA%\D-Dot Dock\icons\`
 
 ## Known Matching Limits
 
@@ -81,8 +85,8 @@ Custom replacement icons: `%APPDATA%\PersonalDock\icons\`
 ## Clean Removal
 
 1. Right-click the tray icon → **Exit**.
-2. If you enabled **Start at sign-in**, disable it in Settings first (or run `schtasks /Delete /TN PersonalDock_AutoStart /F`).
+2. If you enabled **Start at sign-in**, disable it in Settings first (or run `schtasks /Delete /TN DDotDock_AutoStart /F`).
 3. Delete:
-   - `%APPDATA%\PersonalDock\` (settings & custom icons)
-   - `%LOCALAPPDATA%\PersonalDock\` (disposable icon cache)
-   - The `nexus-dock.exe` executable / repo folder.
+   - `%APPDATA%\D-Dot Dock\` (settings & custom icons)
+   - `%LOCALAPPDATA%\D-Dot Dock\` (disposable icon cache)
+   - The `d-dot-dock.exe` executable / repo folder.

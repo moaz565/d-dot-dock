@@ -11,7 +11,7 @@ pub fn cache_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("PersonalDock").join("cache")
+    base.join("D-Dot Dock").join("cache")
 }
 
 fn cache_key(source: &str, icon_override: &str, size_px: u32) -> String {
@@ -95,7 +95,7 @@ fn prune_cache_dir(dir: &Path) {
     }
 }
 
-/// Copies a replacement icon image (PNG/ICO/TIF) into `%APPDATA%\PersonalDock\icons\`.
+/// Copies a replacement icon image (PNG/ICO/TIF) into `%APPDATA%\D-Dot Dock\icons\`.
 pub fn store_icon_copy(src: &Path, pin_id: &str) -> std::io::Result<PathBuf> {
     let dir = crate::config::icons_store_dir();
     fs::create_dir_all(&dir)?;

@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL,
     CB_SETCURSEL, CBS_DROPDOWNLIST, CreateWindowExW, DefWindowProcW, DestroyWindow, ES_AUTOHSCROLL,
     GWLP_USERDATA, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, LB_ADDSTRING,
-    LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, LBS_NOTIFY, MB_ICONINFORMATION, MB_OK,
+    LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, LBS_NOTIFY, LoadIconW, MB_ICONINFORMATION, MB_OK,
     MessageBoxW, RegisterClassW, SW_SHOW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
     SetWindowTextW, ShowWindow, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_SETFONT, WNDCLASSW,
     WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
@@ -154,10 +154,12 @@ impl SettingsWindow {
         drop_msg: u32,
     ) -> Option<Box<Self>> {
         let hinst: HINSTANCE = unsafe { GetModuleHandleW(None) }.ok()?.into();
-        let class_name = to_wide("PersonalDock.Settings");
+        let class_name = to_wide("DDotDock.Settings");
+        let app_icon = unsafe { LoadIconW(Some(hinst), PCWSTR(1usize as *const u16)) }.unwrap_or_default();
         let wc = WNDCLASSW {
             lpfnWndProc: Some(settings_wnd_proc),
             hInstance: hinst,
+            hIcon: app_icon,
             hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as isize as *mut _),
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
@@ -176,7 +178,7 @@ impl SettingsWindow {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW,
                 PCWSTR(class_name.as_ptr()),
-                PCWSTR(to_wide("Personal Dock — Settings").as_ptr()),
+                PCWSTR(to_wide("D-Dot Dock — Settings").as_ptr()),
                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
                 160,
                 80,
@@ -1425,10 +1427,12 @@ struct PickerState {
 
 fn show_app_picker_modal(owner: HWND, apps: &[InstalledApp]) -> Option<InstalledApp> {
     let hinst: HINSTANCE = unsafe { GetModuleHandleW(None) }.ok()?.into();
-    let cls = to_wide("PersonalDock.AppPicker");
+    let cls = to_wide("DDotDock.AppPicker");
+    let app_icon = unsafe { LoadIconW(Some(hinst), PCWSTR(1usize as *const u16)) }.unwrap_or_default();
     let wc = WNDCLASSW {
         lpfnWndProc: Some(picker_wnd_proc),
         hInstance: hinst,
+        hIcon: app_icon,
         hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as isize as *mut _),
         lpszClassName: PCWSTR(cls.as_ptr()),
         ..Default::default()

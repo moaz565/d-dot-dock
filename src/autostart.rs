@@ -2,7 +2,8 @@ use std::fs;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 
-const TASK_NAME: &str = "PersonalDock_AutoStart";
+const TASK_NAME: &str = "DDotDock_AutoStart";
+const LEGACY_TASK_NAME: &str = "PersonalDock_AutoStart";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Escapes special XML characters so paths containing `&`, `<`, `>`, `"`, or `'` stay valid.
@@ -36,7 +37,7 @@ pub fn build_task_xml(exe_path: &str, user_id: &str) -> String {
 <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
   <RegistrationInfo>\r\n\
     <Author>{user}</Author>\r\n\
-    <Description>Start Personal Dock at user sign-in</Description>\r\n\
+    <Description>Start D-Dot Dock at user sign-in</Description>\r\n\
   </RegistrationInfo>\r\n\
   <Triggers>\r\n\
     <LogonTrigger>\r\n\
@@ -109,6 +110,11 @@ pub fn set_enabled(enable: bool) -> Result<(), String> {
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| format!("Failed to run schtasks.exe: {e}"))?;
+        // Also clean up any legacy task from before the rename to D-Dot Dock.
+        let _ = Command::new("schtasks.exe")
+            .args(["/Delete", "/TN", LEGACY_TASK_NAME, "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
         if out.status.success() || !is_enabled() {
             return Ok(());
         }
@@ -131,7 +137,7 @@ pub fn set_enabled(enable: bool) -> Result<(), String> {
     }
 
     let tmp_path =
-        std::env::temp_dir().join(format!("personal_dock_task_{}.xml", std::process::id()));
+        std::env::temp_dir().join(format!("d_dot_dock_task_{}.xml", std::process::id()));
     fs::write(&tmp_path, &utf16_bytes)
         .map_err(|e| format!("Failed to write temp task XML: {e}"))?;
 
@@ -144,6 +150,11 @@ pub fn set_enabled(enable: bool) -> Result<(), String> {
 
     let out = out.map_err(|e| format!("Failed to run schtasks.exe: {e}"))?;
     if out.status.success() && is_enabled() {
+        // Remove legacy task so sign-in never launches a duplicate/stale entry.
+        let _ = Command::new("schtasks.exe")
+            .args(["/Delete", "/TN", LEGACY_TASK_NAME, "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
         Ok(())
     } else {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -160,11 +171,11 @@ mod tests {
     #[test]
     fn task_xml_preserves_spaces_and_required_settings() {
         let xml = build_task_xml(
-            "C:\\Users\\Me\\Downloads\\nexus rust\\nexus-dock.exe",
+            "C:\\Users\\Me\\Downloads\\D-Dot Dock\\d-dot-dock.exe",
             "PC\\Me",
         );
         assert!(
-            xml.contains("<Command>C:\\Users\\Me\\Downloads\\nexus rust\\nexus-dock.exe</Command>")
+            xml.contains("<Command>C:\\Users\\Me\\Downloads\\D-Dot Dock\\d-dot-dock.exe</Command>")
         );
         assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
         assert!(xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));

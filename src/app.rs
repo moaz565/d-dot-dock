@@ -74,11 +74,11 @@ const WM_APP_DROP: u32 = 0x8000 + 21;
 const WM_APP_ANIM_TICK: u32 = 0x8000 + 22;
 const WM_APP_WIN_EVENT: u32 = 0x8000 + 23;
 
-const VISUAL_CLASS: &str = "PersonalDock.Visual";
-const HIT_CLASS: &str = "PersonalDock.HitTarget";
-const GAP_DROP_CLASS: &str = "PersonalDock.GapDrop";
-const OVERFLOW_CLASS: &str = "PersonalDock.Overflow";
-const DRAG_GHOST_CLASS: &str = "PersonalDock.DragGhost";
+const VISUAL_CLASS: &str = "DDotDock.Visual";
+const HIT_CLASS: &str = "DDotDock.HitTarget";
+const GAP_DROP_CLASS: &str = "DDotDock.GapDrop";
+const OVERFLOW_CLASS: &str = "DDotDock.Overflow";
+const DRAG_GHOST_CLASS: &str = "DDotDock.DragGhost";
 
 struct HitContext {
     app: *mut DockApp,
@@ -370,7 +370,7 @@ impl DockApp {
         // it sits right above the Desktop wallpaper and reappears when windows move away.
         let ex_visual = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         let ex_ghost = ex_visual | WS_EX_TOPMOST;
-        let visual_title_w = to_wide("Personal Dock");
+        let visual_title_w = to_wide("D-Dot Dock");
         let visual_hwnd = unsafe {
             CreateWindowExW(
                 ex_visual,
@@ -476,7 +476,7 @@ impl DockApp {
                 let _ = MessageBoxW(
                     Some(visual_hwnd),
                     PCWSTR(to_wide(&msg).as_ptr()),
-                    PCWSTR(to_wide("Personal Dock — Hotkey Conflict").as_ptr()),
+                    PCWSTR(to_wide("D-Dot Dock — Hotkey Conflict").as_ptr()),
                     MB_OK | MB_ICONWARNING,
                 );
             }
@@ -570,7 +570,7 @@ impl DockApp {
                 let _ = MessageBoxW(
                     Some(visual_hwnd),
                     PCWSTR(to_wide(notice).as_ptr()),
-                    PCWSTR(to_wide("Personal Dock — Settings Recovery").as_ptr()),
+                    PCWSTR(to_wide("D-Dot Dock — Settings Recovery").as_ptr()),
                     MB_OK | MB_ICONWARNING,
                 );
             }
@@ -1716,7 +1716,7 @@ impl DockApp {
                                     let _ = MessageBoxW(
                                         Some(self.visual_hwnd),
                                         PCWSTR(to_wide(&msg).as_ptr()),
-                                        PCWSTR(to_wide("Personal Dock — Hotkey Conflict").as_ptr()),
+                                        PCWSTR(to_wide("D-Dot Dock — Hotkey Conflict").as_ptr()),
                                         MB_OK | MB_ICONWARNING,
                                     );
                                 }
@@ -2098,7 +2098,7 @@ fn log_startup_timing() {
     let ft_to_u64 = |ft: FILETIME| ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
     let elapsed_ms = ft_to_u64(now).saturating_sub(ft_to_u64(create)) as f64 / 10_000.0;
     let out = format!("startup_to_first_present_ms={elapsed_ms:.2}\n");
-    let path = std::env::temp_dir().join("personal-dock-bench.txt");
+    let path = std::env::temp_dir().join("d-dot-dock-bench.txt");
     let _ = std::fs::write(path, out);
 }
 

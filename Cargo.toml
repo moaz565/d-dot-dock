@@ -1,8 +1,8 @@
 [package]
-name = "nexus-dock"
+name = "d-dot-dock"
 version = "0.1.0"
 edition = "2024"
-description = "Lightweight native Win32 app-launcher dock for Windows 11"
+description = "D-Dot Dock — Lightweight native Win32 app-launcher dock for Windows 11"
 
 [dependencies]
 serde = { version = "=1.0.230", features = ["derive"] }

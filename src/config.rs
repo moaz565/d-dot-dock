@@ -96,11 +96,38 @@ pub fn derive_label(target: &str, aumid: &str) -> String {
     "Item".to_string()
 }
 
+/// Copies a directory tree (`settings.toml`, `icons/`, `shortcuts/`) non-destructively
+/// when migrating from the previous `PersonalDock` app-data folder to `D-Dot Dock`.
+fn copy_dir_if_missing(src: &Path, dst: &Path) {
+    let Ok(entries) = fs::read_dir(src) else {
+        return;
+    };
+    let _ = fs::create_dir_all(dst);
+    for entry in entries.flatten() {
+        let s = entry.path();
+        let d = dst.join(entry.file_name());
+        if s.is_dir() {
+            copy_dir_if_missing(&s, &d);
+        } else if !d.exists() {
+            let _ = fs::copy(&s, &d);
+        }
+    }
+}
+
 pub fn settings_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("PersonalDock")
+    let current = base.join("D-Dot Dock");
+    let legacy = base.join("PersonalDock");
+    // Preserve existing user pins/icons/shortcuts on first launch after the rename.
+    static MIGRATED: std::sync::Once = std::sync::Once::new();
+    MIGRATED.call_once(|| {
+        if !current.join("settings.toml").exists() && legacy.join("settings.toml").exists() {
+            copy_dir_if_missing(&legacy, &current);
+        }
+    });
+    current
 }
 
 pub fn settings_path() -> PathBuf {
