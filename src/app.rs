@@ -234,6 +234,7 @@ pub struct DockApp {
     hotkey: Option<GlobalHotkey>,
     settings: Settings,
     read_only_future_schema: bool,
+    save_error_notified: std::cell::Cell<bool>,
     icons_raw: Vec<BgraImage>,
     icons_rest: Vec<BgraImage>,
     overflow_img: BgraImage,
@@ -530,6 +531,7 @@ impl DockApp {
             hotkey: Some(hotkey),
             settings,
             read_only_future_schema,
+            save_error_notified: std::cell::Cell::new(false),
             icons_raw,
             icons_rest,
             overflow_img,
@@ -595,11 +597,22 @@ impl DockApp {
     }
 
     fn persist_settings(&self) {
-        let _ = config::save_settings_to(
+        if let Err(err) = config::save_settings_to(
             &config::settings_path(),
             &self.settings,
             self.read_only_future_schema,
-        );
+        ) {
+            log_save_error(&err);
+            // Notify at most once per failure streak so repeated saves never spam the user.
+            if !self.save_error_notified.replace(true) {
+                self.tray.show_warning_balloon(
+                    "D-Dot Dock",
+                    "Could not save settings. Check save-errors.log in the settings folder.",
+                );
+            }
+        } else {
+            self.save_error_notified.set(false);
+        }
     }
 
     fn reload_icons(&mut self) {
@@ -2136,6 +2149,25 @@ impl DockApp {
             let _ = unsafe { DestroyWindow(self.visual_hwnd) };
             self.visual_hwnd = HWND(null_mut());
         }
+    }
+}
+
+fn log_save_error(err: &std::io::Error) {
+    use std::io::Write;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let path = config::settings_dir().join("save-errors.log");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(file, "[{ts}] Failed to save settings: {err}");
     }
 }
 

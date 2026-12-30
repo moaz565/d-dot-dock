@@ -5,7 +5,8 @@ use std::os::windows::ffi::OsStrExt;
 use windows::Win32::Foundation::{HINSTANCE, HWND, POINT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, IDI_APPLICATION, LoadIconW,
@@ -94,6 +95,28 @@ impl TrayIcon {
             let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &self.nid) };
             self.added = false;
         }
+    }
+
+    /// Displays a non-intrusive warning balloon notification from the tray icon.
+    pub fn show_warning_balloon(&self, title: &str, body: &str) {
+        if !self.added {
+            return;
+        }
+        let mut nid = self.nid;
+        nid.uFlags = NIF_INFO;
+        nid.dwInfoFlags = NIIF_WARNING;
+        nid.szInfoTitle.fill(0);
+        nid.szInfo.fill(0);
+
+        let title_w = to_wide(title);
+        let t_len = title_w.len().min(nid.szInfoTitle.len().saturating_sub(1));
+        nid.szInfoTitle[..t_len].copy_from_slice(&title_w[..t_len]);
+
+        let body_w = to_wide(body);
+        let b_len = body_w.len().min(nid.szInfo.len().saturating_sub(1));
+        nid.szInfo[..b_len].copy_from_slice(&body_w[..b_len]);
+
+        let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
     }
 
     pub fn show_context_menu(
