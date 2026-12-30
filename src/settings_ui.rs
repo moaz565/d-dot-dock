@@ -7,19 +7,23 @@ use crate::model::{
 };
 use crate::shell::{self, InstalledApp, to_wide};
 use std::sync::mpsc::Sender;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, DEFAULT_GUI_FONT, GetStockObject, HBRUSH};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    COLOR_BTNFACE, CreateSolidBrush, DEFAULT_GUI_FONT, DeleteObject, GetStockObject, HBRUSH,
+    InvalidateRect,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{IDropTarget, RegisterDragDrop, RevokeDragDrop};
+use windows::Win32::UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW};
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL,
     CB_SETCURSEL, CBS_DROPDOWNLIST, CreateWindowExW, DefWindowProcW, DestroyWindow, ES_AUTOHSCROLL,
     GWLP_USERDATA, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, LB_ADDSTRING,
     LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, LBS_NOTIFY, LoadIconW, MB_ICONINFORMATION, MB_OK,
     MessageBoxW, RegisterClassW, SW_SHOW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowTextW, ShowWindow, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_SETFONT, WNDCLASSW,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    SetWindowTextW, ShowWindow, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::PCWSTR;
 
@@ -41,7 +45,6 @@ const IDC_MOVE_DOWN: i32 = 2019;
 const IDC_UNDO: i32 = 2020;
 const IDC_LOCK: i32 = 2021;
 const IDC_OPEN_FOLDER: i32 = 2022;
-const IDC_DROP_ZONE: i32 = 2023;
 const IDC_STATUS: i32 = 2024;
 
 // Stage 3 appearance & effects controls
@@ -62,6 +65,8 @@ const IDC_HOTKEY_ENABLED: i32 = 2043;
 const IDC_HOTKEY_MODS: i32 = 2044;
 const IDC_HOTKEY_KEY: i32 = 2045;
 const IDC_EDGE_GAP: i32 = 2046;
+const IDC_DOT_COLOR_SWATCH: i32 = 2047;
+const IDC_DOT_COLOR_BTN: i32 = 2048;
 const WM_APP_AUTOSTART_QUERY: u32 = 0x8000 + 41;
 const WM_APP_AUTOSTART_SET_DONE: u32 = 0x8000 + 42;
 
@@ -91,6 +96,7 @@ pub enum SettingsCommand {
         icon_dip: f32,
         gap_dip: f32,
         edge_margin_dip: f32,
+        indicator_color: String,
         max_zoom: f32,
         anim_speed_ms: u32,
         reveal_dwell_ms: u32,
@@ -121,6 +127,10 @@ pub struct SettingsWindow {
     gap_edit: HWND,
     edge_gap_lbl: HWND,
     edge_gap_edit: HWND,
+    dot_color_swatch: HWND,
+    dot_color_brush: HBRUSH,
+    dot_color: String,
+    custom_colors: [COLORREF; 16],
     zoom_edit: HWND,
     anim_edit: HWND,
     reveal_edit: HWND,
@@ -129,7 +139,6 @@ pub struct SettingsWindow {
     hk_mods_cb: HWND,
     hk_key_edit: HWND,
     status: HWND,
-    drop_zone: HWND,
     _drop_target: Option<IDropTarget>,
     pins_snapshot: Vec<PinItem>,
     locked: bool,
@@ -239,14 +248,25 @@ impl SettingsWindow {
         };
 
         let base = (WS_CHILD | WS_VISIBLE).0;
+        // Caption makes it explicit that shortcuts can be dropped straight into the pins list.
+        mk_ctrl(
+            "STATIC",
+            "Pins — drop shortcuts here to pin:",
+            base,
+            16,
+            14,
+            245,
+            18,
+            0,
+        );
         let list = mk_ctrl(
             "LISTBOX",
             "",
             base | WS_BORDER.0 | WS_VSCROLL.0 | WS_TABSTOP.0 | LBS_NOTIFY as u32,
             16,
-            16,
+            34,
             245,
-            340,
+            322,
             IDC_LIST,
         );
 
@@ -312,24 +332,15 @@ impl SettingsWindow {
             IDC_UNDO,
         );
 
-        let drop_zone = mk_ctrl(
-            "STATIC",
-            " Drop files here to pin",
-            base | WS_BORDER.0 | 0x0200,
-            16,
-            436,
-            150,
-            46,
-            IDC_DROP_ZONE,
-        );
+        // Separate drop zone removed: the pins listbox itself is now the OLE drop target.
         mk_ctrl(
             "BUTTON",
             "Add Separator",
             base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
-            172,
-            444,
-            89,
-            30,
+            16,
+            434,
+            245,
+            28,
             IDC_ADD_SEP,
         );
 
@@ -620,18 +631,38 @@ impl SettingsWindow {
             IDC_HOTKEY_KEY,
         );
 
-        let edge_gap_lbl = mk_ctrl("STATIC", "Bottom edge gap:", base, 280, 396, 130, 20, 0);
+        let edge_gap_lbl = mk_ctrl("STATIC", "Bottom edge gap:", base, 280, 396, 114, 20, 0);
         let edge_gap_edit = mk_ctrl(
             "EDIT",
             "",
             base | WS_BORDER.0 | WS_TABSTOP.0,
-            414,
+            396,
             392,
-            52,
+            44,
             24,
             IDC_EDGE_GAP,
         );
-        mk_ctrl("STATIC", "DIP (0-64)", base, 474, 396, 90, 20, 0);
+        mk_ctrl("STATIC", "Dot color:", base, 454, 396, 62, 20, 0);
+        let dot_color_swatch = mk_ctrl(
+            "STATIC",
+            "",
+            base | WS_BORDER.0,
+            518,
+            392,
+            44,
+            24,
+            IDC_DOT_COLOR_SWATCH,
+        );
+        mk_ctrl(
+            "BUTTON",
+            "Pick Color...",
+            base | BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
+            570,
+            391,
+            100,
+            26,
+            IDC_DOT_COLOR_BTN,
+        );
 
         mk_ctrl(
             "BUTTON",
@@ -707,6 +738,8 @@ impl SettingsWindow {
             IDC_STATUS,
         );
 
+        // Register OLE drag-and-drop directly on the pins listbox so users can drop
+        // shortcuts into the list itself instead of a separate tiny drop box.
         let dt: IDropTarget = OleDropTarget::new(
             DropTargetKind::SettingsAddZone,
             drop_tx,
@@ -714,10 +747,20 @@ impl SettingsWindow {
             drop_msg,
         )
         .into();
-        let dt_opt = if unsafe { RegisterDragDrop(drop_zone, &dt) }.is_ok() {
+        let dt_opt = if unsafe { RegisterDragDrop(list, &dt) }.is_ok() {
             Some(dt)
         } else {
             None
+        };
+
+        let init_rgb = config::parse_hex_color(&settings.indicator_color)
+            .unwrap_or([255, 255, 255]);
+        let dot_color_brush = unsafe {
+            CreateSolidBrush(COLORREF(
+                u32::from(init_rgb[0])
+                    | (u32::from(init_rgb[1]) << 8)
+                    | (u32::from(init_rgb[2]) << 16),
+            ))
         };
 
         let mut win = Box::new(Self {
@@ -739,6 +782,10 @@ impl SettingsWindow {
             gap_edit,
             edge_gap_lbl,
             edge_gap_edit,
+            dot_color_swatch,
+            dot_color_brush,
+            dot_color: config::format_hex_color(init_rgb),
+            custom_colors: [COLORREF(0x00FF_FFFF); 16],
             zoom_edit,
             anim_edit,
             reveal_edit,
@@ -747,7 +794,6 @@ impl SettingsWindow {
             hk_mods_cb,
             hk_key_edit,
             status,
-            drop_zone,
             _drop_target: dt_opt,
             pins_snapshot: settings.pins.clone(),
             locked: settings.locked,
@@ -901,6 +947,7 @@ impl SettingsWindow {
                 self.edge_gap_edit,
                 PCWSTR(to_wide(&format!("{:.0}", settings.edge_margin_dip)).as_ptr()),
             );
+            self.set_dot_color(&settings.indicator_color);
             let _ = SetWindowTextW(
                 self.zoom_edit,
                 PCWSTR(to_wide(&format!("{:.2}", settings.max_zoom)).as_ptr()),
@@ -994,9 +1041,31 @@ impl SettingsWindow {
         }
     }
 
+    /// Updates the cached indicator color hex and recreates the swatch brush so
+    /// `WM_CTLCOLORSTATIC` paints the new color immediately.
+    fn set_dot_color(&mut self, hex: &str) {
+        let rgb = config::parse_hex_color(hex).unwrap_or([255, 255, 255]);
+        self.dot_color = config::format_hex_color(rgb);
+        let colorref = COLORREF(
+            u32::from(rgb[0]) | (u32::from(rgb[1]) << 8) | (u32::from(rgb[2]) << 16),
+        );
+        unsafe {
+            let new_brush = CreateSolidBrush(colorref);
+            if !self.dot_color_brush.0.is_null() {
+                let _ = DeleteObject(self.dot_color_brush.into());
+            }
+            self.dot_color_brush = new_brush;
+            let _ = InvalidateRect(Some(self.dot_color_swatch), None, true);
+        }
+    }
+
     pub fn close_and_cleanup(&mut self) {
         if self._drop_target.take().is_some() {
-            let _ = unsafe { RevokeDragDrop(self.drop_zone) };
+            let _ = unsafe { RevokeDragDrop(self.list) };
+        }
+        if !self.dot_color_brush.0.is_null() {
+            let _ = unsafe { DeleteObject(self.dot_color_brush.into()) };
+            self.dot_color_brush = HBRUSH::default();
         }
         if !self.hwnd.0.is_null() {
             unsafe {
@@ -1226,6 +1295,36 @@ unsafe extern "system" fn settings_wnd_proc(
                             }
                         });
                     }
+                    IDC_DOT_COLOR_BTN => {
+                        let rgb = config::parse_hex_color(&win.dot_color)
+                            .unwrap_or([255, 255, 255]);
+                        let initial = COLORREF(
+                            u32::from(rgb[0])
+                                | (u32::from(rgb[1]) << 8)
+                                | (u32::from(rgb[2]) << 16),
+                        );
+                        let mut cc = CHOOSECOLORW {
+                            lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+                            hwndOwner: hwnd,
+                            rgbResult: initial,
+                            lpCustColors: win.custom_colors.as_mut_ptr(),
+                            Flags: CC_FULLOPEN | CC_RGBINIT,
+                            ..Default::default()
+                        };
+                        if unsafe { ChooseColorW(&mut cc) }.as_bool() {
+                            let raw = cc.rgbResult.0;
+                            let picked = [
+                                (raw & 0xFF) as u8,
+                                ((raw >> 8) & 0xFF) as u8,
+                                ((raw >> 16) & 0xFF) as u8,
+                            ];
+                            let hex = config::format_hex_color(picked);
+                            win.set_dot_color(&hex);
+                            win.set_status(&format!(
+                                "Indicator dot color set to {hex}. Click Apply Appearance & Effects to save."
+                            ));
+                        }
+                    }
                     IDC_APPLY_PREFS => {
                         let e_idx = unsafe {
                             SendMessageW(
@@ -1357,6 +1456,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             icon_dip,
                             gap_dip,
                             edge_margin_dip,
+                            indicator_color: win.dot_color.clone(),
                             max_zoom,
                             anim_speed_ms,
                             reveal_dwell_ms,
@@ -1407,6 +1507,13 @@ unsafe extern "system" fn settings_wnd_proc(
                     win.set_status("Task Scheduler denied registration.");
                 }
                 return LRESULT(0);
+            }
+            WM_CTLCOLORSTATIC => {
+                // Paint the indicator dot color preview swatch with its cached solid brush.
+                let ctrl = HWND(lparam.0 as *mut _);
+                if ctrl == win.dot_color_swatch && !win.dot_color_brush.0.is_null() {
+                    return LRESULT(win.dot_color_brush.0 as isize);
+                }
             }
             WM_CLOSE => {
                 win.send(SettingsCommand::Closed);

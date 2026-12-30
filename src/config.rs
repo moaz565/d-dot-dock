@@ -8,6 +8,24 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_INDICATOR_COLOR: &str = "#FFFFFF";
+
+/// Parses a `#RRGGBB` or `RRGGBB` hex string into `[r, g, b]`.
+pub fn parse_hex_color(s: &str) -> Option<[u8; 3]> {
+    let hex = s.trim().strip_prefix('#').unwrap_or_else(|| s.trim());
+    if hex.len() != 6 || !hex.is_ascii() {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+/// Formats `[r, g, b]` as uppercase `#RRGGBB` for config persistence.
+pub fn format_hex_color(rgb: [u8; 3]) -> String {
+    format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -17,6 +35,8 @@ pub struct Settings {
     pub icon_dip: f32,
     pub gap_dip: f32,
     pub edge_margin_dip: f32,
+    /// Hex RGB color (e.g. `"#FFFFFF"`) used for the running-app indicator dot.
+    pub indicator_color: String,
     pub max_zoom: f32,
     pub anim_speed_ms: u32,
     pub hover_effect: HoverEffect,
@@ -41,6 +61,7 @@ impl Default for Settings {
             icon_dip: 48.0,
             gap_dip: 8.0,
             edge_margin_dip: 0.0,
+            indicator_color: DEFAULT_INDICATOR_COLOR.to_string(),
             max_zoom: 1.4,
             anim_speed_ms: 160,
             hover_effect: HoverEffect::Magnify,
@@ -64,6 +85,11 @@ impl Settings {
         self.icon_dip = self.icon_dip.clamp(24.0, 96.0);
         self.gap_dip = self.gap_dip.clamp(0.0, 32.0);
         self.edge_margin_dip = self.edge_margin_dip.clamp(0.0, 64.0);
+        // Normalize invalid or lowercase indicator hex strings so rendering and UI stay in sync.
+        self.indicator_color = match parse_hex_color(&self.indicator_color) {
+            Some(rgb) => format_hex_color(rgb),
+            None => DEFAULT_INDICATOR_COLOR.to_string(),
+        };
         self.max_zoom = self.max_zoom.clamp(1.0, 2.2);
         self.anim_speed_ms = self.anim_speed_ms.clamp(60, 600);
         self.reveal_dwell_ms = self.reveal_dwell_ms.clamp(50, 2000);
@@ -420,6 +446,7 @@ mod tests {
         let mut s = Settings {
             icon_dip: 500.0,
             gap_dip: -10.0,
+            indicator_color: "not-a-color".to_string(),
             max_zoom: 9.0,
             reveal_dwell_ms: 1,
             hide_delay_ms: 999999,
@@ -428,8 +455,25 @@ mod tests {
         s.validate();
         assert_eq!(s.icon_dip, 96.0);
         assert_eq!(s.gap_dip, 0.0);
+        assert_eq!(s.indicator_color, "#FFFFFF");
         assert_eq!(s.max_zoom, 2.2);
         assert_eq!(s.reveal_dwell_ms, 50);
         assert_eq!(s.hide_delay_ms, 5000);
+    }
+
+    #[test]
+    fn indicator_color_hex_parses_and_normalizes() {
+        assert_eq!(parse_hex_color("#38bdf8"), Some([0x38, 0xBD, 0xF8]));
+        assert_eq!(parse_hex_color("ff00aa"), Some([0xFF, 0x00, 0xAA]));
+        assert_eq!(parse_hex_color("#123"), None);
+        assert_eq!(parse_hex_color("zzzzzz"), None);
+        assert_eq!(format_hex_color([0x38, 0xBD, 0xF8]), "#38BDF8");
+
+        let mut s = Settings {
+            indicator_color: "38bdf8".to_string(),
+            ..Default::default()
+        };
+        s.validate();
+        assert_eq!(s.indicator_color, "#38BDF8");
     }
 }

@@ -937,6 +937,17 @@ impl DockApp {
                 hit.top + hit.height() / 2 - self.layout.visual_rect.top,
             ),
         };
+        let [r, g, b] = config::parse_hex_color(&self.settings.indicator_color)
+            .unwrap_or([255, 255, 255]);
+        // Pick a contrasting outline so both bright and very dark user-chosen colors stay visible.
+        let lum = 0.299 * (r as f32) + 0.587 * (g as f32) + 0.114 * (b as f32);
+        let outline = if lum < 64.0 {
+            [255, 255, 255, 190]
+        } else {
+            [0, 0, 0, 210]
+        };
+        // BgraImage stores pixels in premultiplied BGRA byte order.
+        let core = [b, g, r, 255];
         let cw = canvas.width as i32;
         let ch = canvas.height as i32;
         for dy in -4..=4 {
@@ -952,9 +963,9 @@ impl DockApp {
                 }
                 let idx = ((y * cw + x) * 4) as usize;
                 if d2 <= 6 {
-                    canvas.pixels[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]);
+                    canvas.pixels[idx..idx + 4].copy_from_slice(&core);
                 } else {
-                    canvas.pixels[idx..idx + 4].copy_from_slice(&[0, 0, 0, 210]);
+                    canvas.pixels[idx..idx + 4].copy_from_slice(&outline);
                 }
             }
         }
@@ -1232,12 +1243,8 @@ impl DockApp {
         let _ = prev_hovered;
     }
 
-    /// Shows a translucent click-through ghost copy of `idx`'s icon centered at `(x, y)`
-    /// while dragging a pin inside or out of the dock.
-    fn show_drag_ghost(&mut self, idx: usize, x: i32, y: i32) {
-        let Some(img) = self.icons_rest.get(idx) else {
-            return;
-        };
+    /// Uploads an arbitrary `BgraImage` to the click-through drag ghost window centered at `(x, y)`.
+    fn present_drag_ghost_image(&mut self, img: &BgraImage, x: i32, y: i32) {
         let w = img.width.max(1);
         let h = img.height.max(1);
         self.drag_ghost_size = w as i32;
@@ -1287,6 +1294,59 @@ impl DockApp {
             let _ = ShowWindow(self.drag_ghost_hwnd, SW_SHOWNOACTIVATE);
         }
         self.drag_ghost_visible = true;
+    }
+
+    /// Shows a translucent click-through ghost copy of `idx`'s icon centered at `(x, y)`
+    /// while dragging a pin inside or out of the dock. Separators render a matching divider bar.
+    fn show_drag_ghost(&mut self, idx: usize, x: i32, y: i32) {
+        if self.settings.pins.get(idx).is_some_and(PinItem::is_separator) {
+            let sz = self.layout.icon_px.max(16) as u32;
+            let mut img = BgraImage::new(sz, sz);
+            let s = sz as i32;
+            if self.layout.edge.is_horizontal() {
+                let cx = s / 2;
+                let y0 = (sz as f32 * 0.16) as i32;
+                let y1 = s - y0;
+                for yy in y0..y1 {
+                    for dx in -1..=1 {
+                        let xx = cx + dx;
+                        if xx >= 0 && xx < s {
+                            let i = ((yy * s + xx) * 4) as usize;
+                            let px = if dx == 0 {
+                                [235, 235, 235, 225]
+                            } else {
+                                [0, 0, 0, 120]
+                            };
+                            img.pixels[i..i + 4].copy_from_slice(&px);
+                        }
+                    }
+                }
+            } else {
+                let cy = s / 2;
+                let x0 = (sz as f32 * 0.14) as i32;
+                let x1 = s - x0;
+                for xx in x0..x1 {
+                    for dy in -1..=1 {
+                        let yy = cy + dy;
+                        if yy >= 0 && yy < s {
+                            let i = ((yy * s + xx) * 4) as usize;
+                            let px = if dy == 0 {
+                                [235, 235, 235, 225]
+                            } else {
+                                [0, 0, 0, 120]
+                            };
+                            img.pixels[i..i + 4].copy_from_slice(&px);
+                        }
+                    }
+                }
+            }
+            self.present_drag_ghost_image(&img, x, y);
+            return;
+        }
+        let Some(img) = self.icons_rest.get(idx).cloned() else {
+            return;
+        };
+        self.present_drag_ghost_image(&img, x, y);
     }
 
     fn move_drag_ghost(&self, x: i32, y: i32) {
@@ -1678,6 +1738,7 @@ impl DockApp {
                     icon_dip,
                     gap_dip,
                     edge_margin_dip,
+                    indicator_color,
                     max_zoom,
                     anim_speed_ms,
                     reveal_dwell_ms,
@@ -1701,6 +1762,7 @@ impl DockApp {
                     self.settings.icon_dip = icon_dip;
                     self.settings.gap_dip = gap_dip;
                     self.settings.edge_margin_dip = edge_margin_dip;
+                    self.settings.indicator_color = indicator_color;
                     self.settings.max_zoom = max_zoom;
                     self.settings.anim_speed_ms = anim_speed_ms;
                     self.settings.reveal_dwell_ms = reveal_dwell_ms;
@@ -1733,8 +1795,9 @@ impl DockApp {
                         ((self.layout.icon_px as f32) * self.settings.max_zoom).ceil() as i32;
                     if new_peak > old_peak {
                         self.reload_icons();
-                        self.render_visual();
                     }
+                    // Always re-render so color-only changes (e.g. indicator dot color) apply immediately.
+                    self.render_visual();
                     self.sync_settings_ui();
                 }
                 SettingsCommand::Closed => {
@@ -2390,10 +2453,9 @@ unsafe extern "system" fn hit_wnd_proc(
                     }
                     if became_active {
                         // Return icons to rest so visual gaps match hit rects during reorder.
+                        // Show a ghost bar for separators as well as icons so both feel draggable.
                         app.set_hover(None, None);
-                        if let Some(src) = source_idx_for_ghost
-                            && !app.settings.pins.get(src).is_some_and(PinItem::is_separator)
-                        {
+                        if let Some(src) = source_idx_for_ghost {
                             app.show_drag_ghost(src, pt.x, pt.y);
                         }
                     } else if app.drag_ghost_visible {
