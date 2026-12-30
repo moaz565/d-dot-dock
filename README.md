@@ -44,8 +44,8 @@ Optional CLI flags:
 ## Settings Controls
 
 Right-click the tray icon → **Settings** (tool window style — hidden from taskbar and Alt+Tab, accepts keyboard focus normally, closing it leaves the dock running):
-- **Pins:** Add File / Folder / App / Separator, Edit (label, target/AUMID, arguments, work dir, custom icon), Move Up / Down, Remove, Undo Remove, OLE Add drop zone.
-- **Appearance & Effects:** Edge, Hover / Click / Launch effects, Icon DIP, Gap, Zoom, **Anim ms**, **Reveal ms**, **Hide ms**, **Global Hotkey** (enable checkbox, modifier preset, key name: `Space`, `Tab`, `` ` ``, `A`–`Z`, `0`–`9`, `F1`–`F12`).
+- **Pins:** Add File / Folder / App / Separator, drop shortcuts directly onto the pins list, Edit (label, target/AUMID, arguments, work dir, custom icon), Move Up / Down, Remove, Undo Remove.
+- **Appearance & Effects:** Edge, Hover / Click / Launch effects, Icon DIP, Gap, Edge gap (per docked edge), **Dot color** picker, Zoom, **Anim ms**, **Reveal ms**, **Hide ms**, **Global Hotkey** (enable checkbox, modifier preset, key name: `Space`, `Tab`, `` ` ``, `A`–`Z`, `0`–`9`, `F1`–`F12`).
 - **System:** Lock items, **Start at sign-in** (queried and updated off the UI thread so Settings opens immediately), Mode (`Always` / `Auto-hide` / `Dodge`), Open Settings Folder.
 
 ## Configuration Reference
@@ -58,6 +58,8 @@ Settings live at `%APPDATA%\D-Dot Dock\settings.toml` (written atomically with `
 | `edge` | `"bottom"` | `"bottom"`, `"top"`, `"left"`, `"right"` |
 | `icon_dip` | `48.0` | Base icon size in DIP (`24.0`–`96.0`) |
 | `gap_dip` | `8.0` | Gap between icons in DIP (`0.0`–`32.0`) |
+| `edge_margin_dip` | `0.0` | Space between dock and docked edge in DIP (`0.0`–`64.0`) |
+| `indicator_color` | `"#FFFFFF"` | Hex RGB color for the running-app indicator dot |
 | `max_zoom` | `1.4` | Peak hover magnification (`1.0`–`2.2`) |
 | `anim_speed_ms` | `160` | Transition feel (`60`–`600`) |
 | `hover_effect` | `"magnify"` | `"none"`, `"magnify"`, `"swing"` |
@@ -90,3 +92,7 @@ Custom replacement icons: `%APPDATA%\D-Dot Dock\icons\`
    - `%APPDATA%\D-Dot Dock\` (settings & custom icons)
    - `%LOCALAPPDATA%\D-Dot Dock\` (disposable icon cache)
    - The `d-dot-dock.exe` executable / repo folder.
+
+## License
+
+Licensed under the [MIT License](LICENSE).

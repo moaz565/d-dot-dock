@@ -3,6 +3,9 @@ name = "d-dot-dock"
 version = "0.1.1"
 edition = "2024"
 description = "D-Dot Dock — Lightweight native Win32 app-launcher dock for Windows 11"
+license = "MIT"
+repository = "https://github.com/moaz565/d-dot-dock"
+readme = "README.md"
 
 [dependencies]
 serde = { version = "=1.0.230", features = ["derive"] }
